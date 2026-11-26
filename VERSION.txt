@@ -1,0 +1,9 @@
+Gerber Film Layout (PCB Print)
+Version: 1.4.22
+
+Highlights:
+- Independent placement and rotation of original and mirrored film copies.
+- 90-degree rotation controls and frame-based mouse grabbing.
+- Per-board profiles and application-wide defaults.
+- Linux CUPS printing requests print-scaling=none for 1:1 output.
+- Windows GDI printing remains available with optional pywin32.

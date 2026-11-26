@@ -1,0 +1,2 @@
+# Optional: only needed to build a Windows executable.
+pyinstaller>=6.0; sys_platform == "win32"
