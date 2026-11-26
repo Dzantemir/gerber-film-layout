@@ -4,6 +4,12 @@
 
 Suggested GitHub repository: **`gerber-film-layout`**. Repository description and topics are listed in [`GITHUB_METADATA.md`](GITHUB_METADATA.md).
 
+
+
+<img width="1182" height="792" alt="{4FC007F0-D5AF-4C72-BF9E-274F034E5B58}" src="https://github.com/user-attachments/assets/97f797f7-95e3-400d-8df7-38900c3ecd66" />
+
+
+
 ## Features
 
 - Opens Gerber X2 / RS-274X files, Gerber ZIP sets, and Excellon drill files. DipTrace `.dipxml` is intentionally unsupported; export Gerber and Excellon from your CAD application instead.
