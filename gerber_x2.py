@@ -52,7 +52,10 @@ def _decode(data: bytes) -> str:
 
 
 def _file_function(text: str) -> str:
-    m = re.search(r"%TF\.FileFunction,([^*]+)\*%", text, re.I)
+    # X2 attributes are commonly emitted as G04 comments, while some tools use
+    # parameter-style %TF blocks. Accept both forms; plain RS-274X still falls
+    # back to filename-based layer identification.
+    m = re.search(r"(?:%TF\.FileFunction,|G04\s*#@!\s*TF\.FileFunction,)\s*([^*%]+)", text, re.I)
     return m.group(1).strip() if m else ""
 
 

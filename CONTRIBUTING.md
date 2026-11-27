@@ -24,5 +24,7 @@ The CI print paths are mocked. Verify real CUPS/Windows queues and printer-speci
 ## Pull requests
 
 - Keep changes focused and update `README.md` or `INSTALL.md` when user-facing behavior changes.
-- Add regression tests for parser, geometry, export, persistence, or print-dispatch changes.
+- Add a `CHANGELOG.md` entry for user-visible release changes and keep `VERSION.txt` current for releases.
+- Add regression tests for parser, geometry, export, persistence, drag-and-drop, or print-dispatch changes.
+- Use `python3 package_release.py` to create and validate the source archive attached to a GitHub release.
 - Do not commit generated build directories, local settings, credentials, or private PCB designs.

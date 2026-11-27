@@ -1,5 +1,5 @@
 from pathlib import Path
-import tempfile, math
+import tempfile, math, zipfile
 import diptrace_print
 import gerber_x2
 
@@ -23,6 +23,30 @@ if gerber_zip.exists():
     assert {"gerber:copper_top", "gerber:profile"}.issubset(gdoc.default_on)
     assert "gerber:drill_pth" not in gdoc.default_on  # drilling remains opt-in and separate
 
+    # Drop parsing accepts Tcl-quoted paths, ZIP projects, file sets, and project folders.
+    if diptrace_print.tk is not None:
+        class _DropRoot:
+            def __init__(self): self.tk=diptrace_print.tk.Tcl()
+        _drop_app=object.__new__(diptrace_print.PCBPrintApp)
+        _drop_app.root=_DropRoot()
+        _dropped=[]
+        _drop_app.load_file=lambda value:_dropped.append(value)
+        _drop_data=str(gerber_zip)
+        assert _drop_app._on_drop_files(type("E",(),{"data":_drop_data})())==diptrace_print.DND_COPY
+        assert _dropped[-1]==str(gerber_zip)
+        with tempfile.TemporaryDirectory() as _drop_tmp:
+            _drop_dir=Path(_drop_tmp)/"project with spaces"
+            _drop_dir.mkdir()
+            (_drop_dir/"top.gbr").write_text("dummy",encoding="ascii")
+            (_drop_dir/"bottom.gbr").write_text("dummy",encoding="ascii")
+            (_drop_dir/"notes.md").write_text("not a layer",encoding="ascii")
+            _drop_data="{"+str(_drop_dir)+"}"
+            _drop_app._on_drop_files(type("E",(),{"data":_drop_data})())
+            assert _dropped[-1]==[str(_drop_dir/"bottom.gbr"),str(_drop_dir/"top.gbr")]
+            _drop_data="{"+str(_drop_dir/"top.gbr")+"} {"+str(_drop_dir/"bottom.gbr")+"}"
+            _drop_app._on_drop_files(type("E",(),{"data":_drop_data})())
+            assert _dropped[-1]==[str(_drop_dir/"top.gbr"),str(_drop_dir/"bottom.gbr")]
+
     # Mirrored tiles must keep a full requested gap outside very thick frames,
     # and changing frame parameters must trigger a fresh automatic layout.
     from types import SimpleNamespace as _NS
@@ -35,7 +59,14 @@ if gerber_zip.exists():
     _layout_app.crosses_var=_NS(get=lambda:True)
     _layout_app.layer_transforms={"gerber:copper_top":diptrace_print.LayerTransform()}
     _layout_app.tile_offsets={}
+    _layout_app._tile_slots={}
+    _layout_app._tile_slot_cols=1
+    _layout_app._tile_slot_rows=1
+    _layout_app._tile_layout_version=2
+    _layout_app._tile_slot_origin=(0.0,0.0)
     _layout_app._tile_signature=None
+    _layout_app._tile_geometry_signature=None
+    _layout_app.mirror_transforms={}
     _layout_app._layout_bounds=None
     _photo=[20.0,1.0,2.5,2.0,0.1]
     _layout_app._photo_settings=lambda:tuple(_photo)
@@ -44,14 +75,41 @@ if gerber_zip.exists():
     _wide_pitch=math.dist(*_offsets)
     _frame_edge=_photo[1]+_photo[0]
     _cross_edge=_photo[3]+_frame_edge+_photo[2]/2+_photo[4]/2
-    _expected_pitch=max(gdoc.width+2*_frame_edge+5.0,
-                        gdoc.width+2*_cross_edge+0.5)
+    _expected_pitch=max(gdoc.width,gdoc.height)+2*max(_frame_edge,_cross_edge)+5.0
     assert abs(_wide_pitch-_expected_pitch)<1e-6, _wide_pitch
-    _wide_signature=_layout_app._tile_signature
+    _wide_signature=_layout_app._tile_geometry_signature
     _photo[0]=0.25
     _layout_app._prepare_tile_layout({"gerber:copper_top"},"A4",False,5.0,5.0)
-    assert _layout_app._tile_signature!=_wide_signature
+    assert _layout_app._tile_geometry_signature!=_wide_signature
     assert math.dist(*_layout_app.tile_offsets.values())<_wide_pitch
+    # The subsequent layer is assigned an adjacent open cell, not a remote append slot.
+    _old={k:v for k,v in _layout_app.tile_offsets.items()}
+    _layout_app._prepare_tile_layout({"gerber:copper_top","gerber:copper_bottom"},"A4",False,5.0,5.0)
+    assert all(_layout_app.tile_offsets[k]==v for k,v in _old.items())
+    _bottom=_layout_app.tile_offsets[("gerber:copper_bottom",False)]
+    assert math.dist(_old[("gerber:copper_top",False)],_bottom)<=_wide_pitch+1e-6
+
+    # Enabling another Gerber layer must not repack or displace already placed films.
+    _existing_offsets={k:v for k,v in _layout_app.tile_offsets.items()}
+    _layout_app._prepare_tile_layout({"gerber:copper_top","gerber:copper_bottom"},"A4",False,5.0,5.0)
+    assert all(_layout_app.tile_offsets[k]==v for k,v in _existing_offsets.items())
+    assert ("gerber:copper_bottom",False) in _layout_app.tile_offsets
+
+    # Plain legacy RS-274X without X2 attributes is accepted and layer role is inferred.
+    _legacy=bytes([10]).join((
+        b"G04 Legacy RS-274X sample*",b"%FSLAX24Y24*%",b"%MOMM*%",
+        b"%ADD10C,0.2*%",b"D10*",b"X000000Y000000D02*",
+        b"X320000Y000000D01*",b"X320000Y280000D01*",
+        b"X000000Y280000D01*",b"X000000Y000000D01*",b"M02*"))
+    _legacy_layer=gerber_x2.parse_gerber(_legacy,"TopCopper.gbr")
+    assert _legacy_layer.key=="gerber:copper_top" and len(_legacy_layer.shapes)>=4
+    with tempfile.TemporaryDirectory() as _legacy_dir:
+        _legacy_zip=Path(_legacy_dir)/"legacy_rs274x.zip"
+        with zipfile.ZipFile(_legacy_zip,"w",zipfile.ZIP_DEFLATED) as _zf:
+            _zf.writestr("TopCopper.gbr",_legacy)
+        _legacy_doc=diptrace_print.parse_gerber_zip(str(_legacy_zip))
+        assert abs(_legacy_doc.width-32.2)<0.001
+        assert _legacy_doc.layer_labels.get("gerber:copper_top"," ").startswith("Copper — Top")
 
     inner_key, inner_label, inner_role = gerber_x2._layer_identity("Copper,L3,Inr", "inner.gbr")
     assert inner_key == "gerber:copper_l3" and "L3" in inner_label and inner_role == "copper"
@@ -67,6 +125,15 @@ if gerber_zip.exists():
 
     # Layout frame is a separate outline outside the board, with no interior fill.
     base_bounds = diptrace_print.compute_layout_bounds(gdoc, {"gerber:copper_top"})
+    try:
+        diptrace_print.grid_geometry(gdoc,1,1,0,5,"A4",False,False,(-100,-100,400,400))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Print geometry must still reject an oversized 1:1 layout")
+    _preview_geometry=diptrace_print.grid_geometry(
+        gdoc,1,1,0,5,"A4",False,False,(-100,-100,400,400),allow_overflow=True)
+    assert _preview_geometry[2]==1.0  # preview remains 1:1 and can show overflow
     framed_bounds = diptrace_print.compute_layout_bounds(
         gdoc, {"gerber:copper_top"}, frame_enabled=True,
         frame_width=0.25, frame_offset=1.0)
@@ -74,6 +141,11 @@ if gerber_zip.exists():
     assert framed_bounds[1] < base_bounds[1] - 1.0
     assert framed_bounds[2] > base_bounds[2] + 1.0
     assert framed_bounds[3] > base_bounds[3] + 1.0
+    _moved_bounds=diptrace_print.compute_layout_bounds(
+        gdoc,{"gerber:copper_top"},{"gerber:copper_top":diptrace_print.LayerTransform(dx=1000)})
+    assert _moved_bounds[0]>base_bounds[0]+900
+    assert diptrace_print._bounds_visible_on_canvas(_moved_bounds,-950,50,1,100,100)
+    assert not diptrace_print._bounds_visible_on_canvas(base_bounds,-950,50,1,100,100)
 
     # Separate layer PDF exports have their own page/image and never combine copper + legend.
     _td = Path(tempfile.mkdtemp())
@@ -248,9 +320,15 @@ _settings_app.mirror_transforms = {"gerber:copper_top":diptrace_print.LayerTrans
 _settings_app.active_mirror_copy_var = _TestVar(True)
 _settings_app.status_var = _TestVar("")
 _settings_app.gerber_mode = True
-_settings_app.tile_offsets = {}
+_settings_app.tile_offsets = {("gerber:copper_top",False):(-12.0,0.0),
+                              ("gerber:copper_top",True):(12.0,0.0)}
+_settings_app._tile_slots = {("gerber:copper_top",False):0,
+                             ("gerber:copper_top",True):1}
+_settings_app._tile_slot_cols = 2
+_settings_app._tile_slot_origin = (0.0,0.0)
 _settings_app._tile_signature = None
 _settings_app._layout_bounds = None
+_settings_app.root=SimpleNamespace(after_cancel=lambda *_:None)
 for _name,_value in {
     "paper_var":"A3", "orient_var":"Landscape", "cols_var":"3", "rows_var":"2",
     "gap_var":"4", "margin_var":"6", "fit_var":False, "mirror_alt_var":False,
@@ -258,13 +336,16 @@ for _name,_value in {
     "frame_var":True, "frame_width_var":"0.3", "frame_offset_var":"1.2",
     "crosses_var":True, "cross_size_var":"3", "cross_offset_var":"2.5",
     "cross_width_var":"0.1", "sync_pair_var":True, "drag_group_var":False,
+    "grid_visible_var":False, "grid_spacing_var":"5", "grid_snap_var":False,
+    "show_layer_tooltip_var":True, "show_zoom_controls_var":True,
     "move_x_var":"", "move_y_var":"", "angle_var":"",
 }.items(): setattr(_settings_app,_name,_TestVar(_value))
 _settings_path=Path(tempfile.mkdtemp())/"PCB_Print"/"settings.json"
 _settings_app._settings_store_path=lambda:_settings_path
 assert _settings_app.save_board_settings(silent=True)
 _saved=json.loads(_settings_path.read_text(encoding="utf-8"))
-assert _saved["boards"]["fixture-board-path"]["schema_version"]==3
+assert _saved["boards"]["fixture-board-path"]["schema_version"]==5
+assert _saved["boards"]["fixture-board-path"]["tile_offsets"]["gerber:copper_top::0"]==[-12.0,0.0]
 assert _saved["boards"]["fixture-board-path"]["paper"]=="A3"
 assert _saved["boards"]["fixture-board-path"]["printer_name"]=="Test Printer"
 assert _saved["boards"]["fixture-board-path"]["transforms"]["gerber:copper_top"]["angle"]==90
@@ -285,13 +366,22 @@ assert _settings_app.printer_var.get()=="Test Printer"
 assert _settings_app.move_x_var.get()=="14.000" and _settings_app.angle_var.get()=="45.000"
 assert _settings_app.mirror_transforms["gerber:copper_top"].dy==2.0
 assert _settings_app.active_mirror_copy_var.get() is True
+assert _settings_app.tile_offsets[("gerber:copper_top",False)]==(-12.0,0.0)
+assert _settings_app._tile_slots[("gerber:copper_top",True)]==1
 assert _settings_app.sync_pair_var.get() is False  # independent Top/Bottom by default after migration
-# App-wide defaults are stored beside board profiles and can be reapplied independently.
+# App-wide defaults are stored beside board profiles; tooltip preference persists immediately.
 _settings_app.paper_var.set("A5")
+_settings_app.show_layer_tooltip_var.set(False)
+_settings_app._layer_tooltip_setting_changed()
+assert json.loads(_settings_path.read_text(encoding="utf-8"))["defaults"]["show_layer_tooltip"] is False
 assert _settings_app._save_app_defaults()
 _settings_app.paper_var.set("A4")
+_settings_app.show_layer_tooltip_var.set(True)
+_settings_app.show_zoom_controls_var.set(False)
 assert _settings_app._load_app_defaults()
 assert _settings_app.paper_var.get()=="A5"
+assert _settings_app.show_layer_tooltip_var.get() is False
+assert _settings_app.show_zoom_controls_var.get() is True
 assert "defaults" in json.loads(_settings_path.read_text(encoding="utf-8"))
 from unittest.mock import patch as _patch
 with _patch.object(diptrace_print,"messagebox",SimpleNamespace(askyesno=lambda *_:True)):
@@ -299,6 +389,7 @@ with _patch.object(diptrace_print,"messagebox",SimpleNamespace(askyesno=lambda *
 _reset_store=json.loads(_settings_path.read_text(encoding="utf-8"))
 assert "defaults" not in _reset_store and "fixture-board-path" in _reset_store["boards"]
 assert _settings_app.paper_var.get()=="A4"
+assert _settings_app.show_layer_tooltip_var.get() is True
 print("Per-board and app-default settings persistence/reset OK")
 
 # Shift + left-drag rotates a hovered layer directly on the preview sheet.
@@ -314,15 +405,22 @@ _drag_app.sync_pair_var=_TestVar(False)
 _drag_app.preview_scale_mm=2.0
 _drag_app._layout_bounds=None
 _drag_app._tile_signature=None
+_drag_app._pending_redraw=None
+_drag_app.root=SimpleNamespace(after=lambda *_:"timer",after_cancel=lambda *_:None)
+_drag_app.grid_visible_var=_TestVar(False)
+_drag_app.grid_snap_var=_TestVar(False)
+_drag_app.measure_mode_var=_TestVar(False)
 _drag_app._preview_hit_regions=[
     ([(80,80),(160,80),(160,160),(80,160)],"gerber:copper_top",False),
     ([(180,80),(260,80),(260,160),(180,160)],"gerber:copper_top",True),
     ([(70,70),(170,70),(170,170),(70,170)],"gerber:copper_top",False),  # frame grip region
 ]
 _drag_app._active_layer_changed=lambda:None
-_drag_app.redraw=lambda:None
+_drag_redraws=[0]; _canvas_moves=[]
+_drag_app.redraw=lambda:_drag_redraws.__setitem__(0,_drag_redraws[0]+1)
 _drag_app.canvas=SimpleNamespace(find_withtag=lambda _tag:(1,),
-    gettags=lambda _item:("primitive","layer::gerber:copper_top"),configure=lambda **_kw:None)
+    gettags=lambda _item:("primitive","layer::gerber:copper_top"),configure=lambda **_kw:None,
+    move=lambda *args:_canvas_moves.append(args))
 _drag_app._drag_start(SimpleNamespace(x=100,y=100,state=0x0001))
 _drag_app._drag_motion(SimpleNamespace(x=140,y=100))
 _drag_app._drag_end(SimpleNamespace(x=140,y=100))
@@ -332,6 +430,17 @@ _drag_app._drag_motion(SimpleNamespace(x=110,y=90))
 _drag_app._drag_end(SimpleNamespace(x=110,y=90))
 _dragged=_drag_app.layer_transforms["gerber:copper_top"]
 assert abs(_dragged.dx-5.0)<1e-9 and abs(_dragged.dy-5.0)<1e-9
+assert _drag_redraws[0]==0 and _canvas_moves  # motion reuses canvas vectors, no full redraw
+_drag_app.grid_visible_var.set(True); _drag_app.grid_snap_var.set(True)
+_drag_app.grid_spacing_var=_TestVar("10")
+_drag_app._view_geometry={"page_x":0.0,"page_y":0.0,"pxmm":2.0,"ph":300.0,"pw":210.0}
+_before_snap=_drag_app.layer_transforms["gerber:copper_top"].dx
+_drag_app._drag_start(SimpleNamespace(x=100,y=100,state=0))
+_drag_app._drag_motion(SimpleNamespace(x=130,y=100))
+_drag_app._drag_end(SimpleNamespace(x=130,y=100))
+assert abs(_drag_app.layer_transforms["gerber:copper_top"].dx-(_before_snap+20.0))<1e-9
+_drag_app.layer_transforms["gerber:copper_top"]=_dragged
+_drag_app.grid_visible_var.set(False); _drag_app.grid_snap_var.set(False)
 _drag_app._drag_start(SimpleNamespace(x=300,y=200,state=0))
 assert _drag_app._drag_state is None  # outside board/frame is not a grab target
 _drag_app._drag_start(SimpleNamespace(x=200,y=100,state=0))
@@ -364,6 +473,25 @@ assert _pair_effective[("gerber:copper_top",False)].angle_deg==110.0
 assert _pair_effective[("gerber:copper_top",True)].angle_deg==90.0
 assert _pair_effective[("gerber:copper_top",False)].dx!=_pair_effective[("gerber:copper_top",True)].dx
 print("Independent original/mirror dragging, frame grab, and rotations OK")
+
+# Drag-to-measure ruler records physical millimeters and supports persistent marks.
+_ruler=object.__new__(diptrace_print.PCBPrintApp)
+_ruler.measure_mode_var=_TestVar(True)
+_ruler._view_geometry={"page_x":0.0,"page_y":0.0,"pxmm":2.0,"ph":100.0,"pw":100.0}
+_ruler._measurements=[]
+_ruler._measure_state=None
+_ruler.status_var=_TestVar("")
+_ruler.canvas=SimpleNamespace(delete=lambda *_:None,create_line=lambda *_,**__:None,
+    create_oval=lambda *_,**__:None,create_text=lambda *_,**__:None,
+    tag_raise=lambda *_:None,configure=lambda **_:None)
+_ruler._measure_drag_start(SimpleNamespace(x=20,y=160))
+_ruler._measure_drag_motion(SimpleNamespace(x=60,y=120))
+assert not _ruler._measurements and _ruler._measure_state is not None
+assert _ruler._measure_drag_end(SimpleNamespace(x=60,y=120))
+assert len(_ruler._measurements)==1
+assert abs(math.dist(*_ruler._measurements[0])-math.sqrt(800))<1e-9
+assert "28.284 mm" in _ruler.status_var.get()
+print("Drag-to-measure ruler and millimeter readout OK")
 
 # Windows GDI print backend is importable without loading optional Win32 extensions on non-Windows.
 import windows_print
@@ -467,6 +595,7 @@ if 'gdoc' in globals() and __import__('os').name!='nt':
     _linux_app._prepare_tile_layout=lambda *_args:setattr(_linux_app,'_layout_bounds',None)
     _linux_app._effective_transforms=lambda _selected:{}
     _linux_app._layout_bounds=None
+    _linux_app._layout_display_shift=[0.0,0.0]
     _linux_app.mirror_pair_var=_TestVar(False)
     _linux_app.mirror_bottom_var=_TestVar(True)
     _linux_app.negative_var=_TestVar(False)

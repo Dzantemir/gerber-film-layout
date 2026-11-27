@@ -4,7 +4,7 @@
 
 - Python 3.10 or newer.
 - Tkinter for the GUI. Install it from your operating system package manager; do not try to install Tkinter with `pip`.
-- The core parser, PDF/SVG export, and tests use the Python standard library only.
+- The parser and PDF/SVG export use the Python standard library. Native file drag-and-drop support is bundled under `vendor/`.
 
 ## Linux
 
@@ -40,15 +40,12 @@ python3 diptrace_print.py --check tests/fixtures/sample_gerber_set.zip
 
 1. Install Python 3.10+ with **Tcl/Tk and IDLE** enabled.
 2. Run `run_windows.bat`.
-3. For direct GDI printing and the driver's settings dialog, install the optional dependency:
+3. Drag-and-drop is bundled and works without extra packages. For optional Windows direct-print support and the driver's settings dialog, install:
 
    ```powershell
    py -3 -m pip install -r requirements.txt
    ```
 
-   Or run `install_windows_printing.bat`.
-
-PDF/SVG export and Gerber parsing do not require `pywin32`.
 
 ### Optional Windows executable
 

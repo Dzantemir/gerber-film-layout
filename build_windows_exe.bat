@@ -1,12 +1,12 @@
 @echo off
 chcp 65001 >nul
 cd /d "%~dp0"
-echo Installing PyInstaller (one-time setup)...
-py -3 -m pip install --upgrade pyinstaller
+echo Installing application and build dependencies...
+py -3 -m pip install --upgrade -r requirements.txt -r requirements-build.txt
 if errorlevel 1 goto failed
 
 echo Building GerberFilmLayout.exe...
-py -3 -m PyInstaller --noconfirm --clean --onefile --windowed --name GerberFilmLayout --hidden-import=gerber_x2 diptrace_print.py
+py -3 -m PyInstaller --noconfirm --clean --onefile --windowed --name GerberFilmLayout --hidden-import=gerber_x2 --paths vendor --add-data "vendor;vendor" diptrace_print.py
 if errorlevel 1 goto failed
 
 echo.

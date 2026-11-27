@@ -50,7 +50,8 @@ def print_sheet_gdi(doc, selected, *, cols, rows, gap, margin, paper, landscape,
                     mirror_alt, mirror_bottom, negative_mask, transforms,
                     frame_enabled, frame_width, frame_offset,
                     crosses_enabled, cross_size, cross_offset, cross_width,
-                    mirror_pair_enabled, printer_name=None, devmode=None):
+                    mirror_pair_enabled, printer_name=None, devmode=None,
+                    layout_bounds_override=None, layout_origin_shift=(0.0,0.0)):
     """Render the vector artwork directly to the Windows printer DC (no PDF viewer)."""
     try:
         import win32con
@@ -116,12 +117,13 @@ def print_sheet_gdi(doc, selected, *, cols, rows, gap, margin, paper, landscape,
                 f"but the application has selected {paper} ({pwmm:.0f} × {phmm:.0f} mm). "
                 "Check the paper size in the printer properties.")
 
-        layout_bounds = compute_layout_bounds(
+        layout_bounds = layout_bounds_override or compute_layout_bounds(
             doc, selected, transforms, mirror_bottom, negative_mask,
             frame_enabled, frame_width, crosses_enabled, cross_size,
             cross_offset, frame_offset, mirror_pair_enabled)
         page_w, page_h, scale, x0, y0, bw, bh = grid_geometry(
             doc, cols, rows, gap, margin, paper, landscape, fit, layout_bounds)
+        x0+=layout_origin_shift[0]; y0+=layout_origin_shift[1]
         pxmm_x = dpi_x / 25.4 * scale
         pxmm_y = dpi_y / 25.4 * scale
         minx, miny, maxx, maxy = doc.board_bounds
