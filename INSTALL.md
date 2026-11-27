@@ -4,7 +4,8 @@
 
 - Python 3.10 or newer.
 - Tkinter for the GUI. Install it from your operating system package manager; do not try to install Tkinter with `pip`.
-- The parser and PDF/SVG export use the Python standard library. Native file drag-and-drop support is bundled under `vendor/`.
+- Pillow (`Pillow>=9.2`) is used for temporary raster previews during pan, zoom, and layer drag/rotation; settled previews and PDF/SVG exports remain vector. Install it with `python -m pip install -r requirements.txt` (or through your OS packages).
+- Native file drag-and-drop support is bundled under `vendor/`.
 
 ## Linux
 
@@ -12,7 +13,7 @@ Debian, Ubuntu, and Linux Mint:
 
 ```bash
 sudo apt update
-sudo apt install python3 python3-tk
+sudo apt install python3 python3-tk python3-pil
 ```
 
 For printer discovery and CUPS printing, also install:
@@ -39,12 +40,12 @@ python3 diptrace_print.py --check tests/fixtures/sample_gerber_set.zip
 ## Windows 10/11
 
 1. Install Python 3.10+ with **Tcl/Tk and IDLE** enabled.
-2. Run `run_windows.bat`.
-3. Drag-and-drop is bundled and works without extra packages. For optional Windows direct-print support and the driver's settings dialog, install:
+2. Install runtime packages (Pillow enables the fast temporary raster preview):
 
    ```powershell
    py -3 -m pip install -r requirements.txt
    ```
+3. Run `run_windows.bat`. Drag-and-drop support is bundled. The requirements file also installs optional Windows direct-print support and driver settings via `pywin32`.
 
 
 ### Optional Windows executable

@@ -95,6 +95,57 @@ if gerber_zip.exists():
     assert all(_layout_app.tile_offsets[k]==v for k,v in _existing_offsets.items())
     assert ("gerber:copper_bottom",False) in _layout_app.tile_offsets
 
+    # Preview scrollbars map fractions and step scrolling back to sheet pan offsets.
+    _scroll_probe=object.__new__(diptrace_print.PCBPrintApp)
+    _scroll_probe._view_geometry={"pw":300.0,"ph":225.0,"base_pxmm":4.0,"pxmm":4.0,
+                                  "page_x":-300.0,"page_y":-150.0,
+                                  "canvas_w":600.0,"canvas_h":450.0}
+    _scroll_probe.zoom=1.0
+    _scroll_probe.pan_x=0.0; _scroll_probe.pan_y=0.0
+    _scroll_redraw=[]
+    _scroll_probe.redraw=lambda:_scroll_redraw.append(True)
+    assert _scroll_probe._preview_scroll("x","moveto","0.0")=="break"
+    assert abs(_scroll_probe.pan_x-300.0)<1e-6
+    _scroll_probe._view_geometry["page_x"]=0.0
+    assert _scroll_probe._preview_scroll("x","scroll","1","units")=="break"
+    assert abs(_scroll_probe.pan_x-258.0)<1e-6
+    assert len(_scroll_redraw)==2
+    _scroll_probe._view_geometry={"pw":300.0,"ph":225.0,"base_pxmm":4.0,
+                                  "page_x":-300.0,"page_y":-225.0,
+                                  "canvas_w":600.0,"canvas_h":450.0}
+    _scroll_probe.zoom=1.0; _scroll_probe.pan_x=1000.0; _scroll_probe.pan_y=-1000.0
+    _scroll_probe._clamp_view_pan()
+    assert abs(_scroll_probe.pan_x-300.0)<1e-6 and abs(_scroll_probe.pan_y+225.0)<1e-6
+    class _ScrollBarProbe:
+        def __init__(self): self.visible=False; self.range=(0.0,1.0)
+        def grid(self): self.visible=True
+        def grid_remove(self): self.visible=False
+        def set(self,a,b): self.range=(float(a),float(b))
+    _scroll_probe.preview_hscroll=_ScrollBarProbe()
+    _scroll_probe.preview_vscroll=_ScrollBarProbe()
+    _scroll_probe._preview_scrollbar_state=(False,False)
+    _scroll_probe._view_geometry={"pw":300.0,"ph":225.0,"pxmm":4.0,
+                                  "page_x":-300.0,"page_y":-225.0,
+                                  "canvas_w":600.0,"canvas_h":450.0}
+    _scroll_probe._update_preview_scrollbars()
+    assert _scroll_probe.preview_hscroll.visible and _scroll_probe.preview_vscroll.visible
+    assert _scroll_probe.preview_hscroll.range==(0.25,0.75)
+    _scroll_probe._view_geometry.update(pw=100.0,ph=100.0,page_x=100.0,page_y=100.0)
+    _scroll_probe._update_preview_scrollbars()
+    assert not _scroll_probe.preview_hscroll.visible and not _scroll_probe.preview_vscroll.visible
+    class _SidebarCanvasProbe:
+        def __init__(self,visible_range): self.visible_range=visible_range; self.height=600; self.scrolled=[]
+        def winfo_height(self): return self.height
+        def yview(self): return self.visible_range
+        def yview_scroll(self,*args): self.scrolled.append(args)
+    _sidebar_probe=object.__new__(diptrace_print.PCBPrintApp)
+    _fixed_sidebar=_SidebarCanvasProbe((0.0,1.0))
+    assert _sidebar_probe._scroll_sidebar_canvas(_fixed_sidebar,type("E",(),{"delta":-120,"num":0})())=="break"
+    assert _fixed_sidebar.scrolled==[]
+    _long_sidebar=_SidebarCanvasProbe((0.0,0.65))
+    assert _sidebar_probe._scroll_sidebar_canvas(_long_sidebar,type("E",(),{"delta":-120,"num":0})())=="break"
+    assert _long_sidebar.scrolled==[(2,"units")]
+
     # Plain legacy RS-274X without X2 attributes is accepted and layer role is inferred.
     _legacy=bytes([10]).join((
         b"G04 Legacy RS-274X sample*",b"%FSLAX24Y24*%",b"%MOMM*%",
@@ -254,6 +305,29 @@ if gerber_zip.exists():
     bottom_point = diptrace_print.transform_xy(4, 5, gdoc, "gerber:copper_bottom", transforms, True, False)
     assert top_point != bottom_point
 
+    # Preview transform closure must match the canonical transform order and invert it.
+    for _key in ("gerber:copper_top", "gerber:copper_bottom", "gerber:profile"):
+        for _bottom in (False, True):
+            for _alt in (False, True):
+                for _paired in (False, True):
+                    _tr=diptrace_print.LayerTransform(2.25,-1.75,37.0)
+                    _fast=diptrace_print._make_preview_transform(
+                        gdoc,_key,_tr,_bottom,_alt,_paired)
+                    for _point in ((0.0,0.0),(4.0,5.0),(gdoc.width,gdoc.height)):
+                        _expected=diptrace_print.transform_xy(
+                            *_point,gdoc,_key,{(_key,_paired):_tr},_bottom,_alt,_paired)
+                        _actual=_fast(*_point)
+                        assert math.dist(_expected,_actual)<1e-9, (_key,_expected,_actual)
+                        assert math.dist(_point,_fast.inverse(*_actual))<1e-9
+    _circle=diptrace_print.Primitive("drill","circle",[(4.0,5.0),(1.5,0.0)],
+                                     width=0.2,hole_d=4.0,fill=True)
+    assert _circle.bounds==(1.9,2.9,6.1,7.1)
+    _stroke=diptrace_print.Primitive("copper","line",[(0.0,2.0),(4.0,2.0)],width=0.4)
+    assert _stroke.bounds==(-0.2,1.8,4.2,2.2)
+    _index=diptrace_print._index_preview_primitives(gdoc)
+    assert sum(map(len,_index.values()))==len(gdoc.primitives)
+    assert all(p.key==_layer for _layer,_items in _index.items() for _i,p in _items)
+
 # ---- Regression tests for parser fixes (synthetic Gerber / Excellon) ----
 import gerber_x2 as gx
 
@@ -337,7 +411,7 @@ for _name,_value in {
     "crosses_var":True, "cross_size_var":"3", "cross_offset_var":"2.5",
     "cross_width_var":"0.1", "sync_pair_var":True, "drag_group_var":False,
     "grid_visible_var":False, "grid_spacing_var":"5", "grid_snap_var":False,
-    "show_layer_tooltip_var":True, "show_zoom_controls_var":True,
+    "show_layer_tooltip_var":True, "show_zoom_controls_var":True, "raster_preview_var":True,
     "move_x_var":"", "move_y_var":"", "angle_var":"",
 }.items(): setattr(_settings_app,_name,_TestVar(_value))
 _settings_path=Path(tempfile.mkdtemp())/"PCB_Print"/"settings.json"
@@ -373,15 +447,18 @@ assert _settings_app.sync_pair_var.get() is False  # independent Top/Bottom by d
 _settings_app.paper_var.set("A5")
 _settings_app.show_layer_tooltip_var.set(False)
 _settings_app._layer_tooltip_setting_changed()
-assert json.loads(_settings_path.read_text(encoding="utf-8"))["defaults"]["show_layer_tooltip"] is False
+_ui_defaults=json.loads(_settings_path.read_text(encoding="utf-8"))["defaults"]
+assert _ui_defaults["show_layer_tooltip"] is False and _ui_defaults["raster_preview"] is True
 assert _settings_app._save_app_defaults()
 _settings_app.paper_var.set("A4")
 _settings_app.show_layer_tooltip_var.set(True)
 _settings_app.show_zoom_controls_var.set(False)
+_settings_app.raster_preview_var.set(False)
 assert _settings_app._load_app_defaults()
 assert _settings_app.paper_var.get()=="A5"
 assert _settings_app.show_layer_tooltip_var.get() is False
 assert _settings_app.show_zoom_controls_var.get() is True
+assert _settings_app.raster_preview_var.get() is True
 assert "defaults" in json.loads(_settings_path.read_text(encoding="utf-8"))
 from unittest.mock import patch as _patch
 with _patch.object(diptrace_print,"messagebox",SimpleNamespace(askyesno=lambda *_:True)):
@@ -473,6 +550,115 @@ assert _pair_effective[("gerber:copper_top",False)].angle_deg==110.0
 assert _pair_effective[("gerber:copper_top",True)].angle_deg==90.0
 assert _pair_effective[("gerber:copper_top",False)].dx!=_pair_effective[("gerber:copper_top",True)].dx
 print("Independent original/mirror dragging, frame grab, and rotations OK")
+
+# Temporary raster proxy can reproduce basic Canvas geometry with transparency and tags.
+if diptrace_print.Image is not None:
+    class _RasterCanvasProbe:
+        def find_all(self): return (1,2,3,4)
+        def winfo_width(self): return 24
+        def winfo_height(self): return 20
+        def type(self,item): return {1:"line",2:"rectangle",3:"polygon",4:"line"}[item]
+        def coords(self,item):
+            return {1:(1,2,20,2),2:(4,4,9,9),3:(12,5,18,5,18,11,12,11),
+                    4:(13,5,21,5,21,13,13,13,13,5)}[item]
+        def gettags(self,item):
+            return {1:("primitive",),2:("frame",),3:("primitive","instance::k::0"),
+                    4:("frame",)}[item]
+        def itemconfigure(self,item):
+            def opt(value): return ("","","","",value)
+            return {"fill":opt({1:"#ff0000",2:"",3:"#0000ff",4:"#000000"}[item]),
+                    "outline":opt({1:"",2:"#00ff00",3:"",4:""}[item]),
+                    "width":opt(4 if item==4 else 2),
+                    "joinstyle":opt("miter" if item==4 else "round"),
+                    "capstyle":opt("butt")}
+    _raster_app=object.__new__(diptrace_print.PCBPrintApp)
+    _raster_app.canvas=_RasterCanvasProbe()
+    _raster_image=_raster_app._snapshot_canvas()
+    assert _raster_image.size==(24,20)
+    assert _raster_image.getpixel((2,2))[0]>200
+    assert _raster_image.getpixel((4,4))[1]>200
+    assert _raster_image.getpixel((11,3))[3]>0  # mitered frame corner, not a rounded join
+    _layer_image=_raster_app._snapshot_canvas(include_instances=("instance::k::0",))
+    assert _layer_image.getpixel((14,7))[2]>200
+    assert _layer_image.getpixel((6,6))[3]==0
+
+    # Raster layer rotation is centered on the board anchor and uses a cropped image.
+    from PIL import Image as _PILImage
+    _rotate_probe=object.__new__(diptrace_print.PCBPrintApp)
+    _rotate_probe.layer_transforms={"k":diptrace_print.LayerTransform(angle_deg=90.0)}
+    _rotate_probe.mirror_transforms={}
+    _rot_src=_PILImage.new("RGBA",(20,20),(0,0,0,0)); _rot_src.putpixel((15,5),(255,0,0,255))
+    _rotate_probe._raster_layer_items={"instance::k::0":{"item":1,"source":_rot_src,
+        "center":(50.0,40.0),"origin":(45,35),"base_angle":0.0}}
+    _rotate_probe.canvas=SimpleNamespace(itemconfigure=lambda *_a,**_k:None,
+        coords=lambda *_a:None)
+    _original_photo=diptrace_print.ImageTk.PhotoImage
+    try:
+        diptrace_print.ImageTk.PhotoImage=lambda image,master:image
+        _rotate_probe._rotate_raster_layers({"targets":["k"],"paired":False,
+            "starts":{"k":diptrace_print.LayerTransform()}})
+    finally:
+        diptrace_print.ImageTk.PhotoImage=_original_photo
+    _rotated=_rotate_probe._raster_layer_items["instance::k::0"]["photo"]
+    assert _rotated.getpixel((7,6))[0]>100
+
+# Zoom keeps the cursor's sheet point anchored in the temporary image transform.
+_zoom_probe=object.__new__(diptrace_print.PCBPrintApp)
+_zoom_probe._raster_mode="scene"; _zoom_probe.zoom=1.0
+_zoom_probe.pan_x=0.0; _zoom_probe.pan_y=0.0; _zoom_probe.preview_scale_mm=2.0
+_zoom_probe._view_geometry={"pw":100.0,"ph":100.0,"base_pxmm":2.0,"pxmm":2.0,
+    "page_x":200.0,"page_y":150.0,"canvas_w":600.0,"canvas_h":500.0}
+_zoom_probe._preview_hit_regions=[([(300.0,250.0),(320.0,250.0),(320.0,270.0)],"k",False)]
+_zoom_probe.canvas=SimpleNamespace(winfo_width=lambda:600,winfo_height=lambda:500)
+_zoom_probe._rescale_raster_scene=lambda *args:True
+_zoom_probe._update_preview_scrollbars=lambda:None
+_zoom_probe._schedule_vector_restore=lambda *_a:None
+_zoom_probe._zoom_at(2.0,300.0,250.0)
+assert _zoom_probe._view_geometry["page_x"]+50*_zoom_probe._view_geometry["pxmm"]==300.0
+assert _zoom_probe._view_geometry["page_y"]+(100-50)*_zoom_probe._view_geometry["pxmm"]==250.0
+print("Temporary raster renderer, zoom anchor, and layer rotation OK")
+
+# Raster frames are coalesced to one scheduled update at the 30-ish FPS target.
+_frame_probe=object.__new__(diptrace_print.PCBPrintApp)
+_frame_callbacks=[]
+_frame_probe.root=SimpleNamespace(after=lambda delay,callback:(_frame_callbacks.append((delay,callback)) or "frame"),
+    after_cancel=lambda *_:None)
+_frame_probe._raster_frame_after=None
+_frame_probe._raster_mode="scene"
+_frame_probe._raster_scene_transform=(1.0,0.0,0.0)
+_frame_probe._raster_pending_resample=None
+_frame_probe._raster_pending_layer_moves={}
+_frame_probe._raster_pending_rotation=None
+_frame_updates=[]
+_frame_probe._render_raster_scene=lambda *args:_frame_updates.append(args)
+_frame_probe._update_preview_scrollbars=lambda:None
+_frame_probe._queue_raster_frame(diptrace_print.Image.Resampling.NEAREST)
+_frame_probe._raster_scene_transform=(1.0,12.0,7.0)
+_frame_probe._queue_raster_frame(diptrace_print.Image.Resampling.BICUBIC)
+assert len(_frame_callbacks)==1 and _frame_callbacks[0][0]==33
+_frame_callbacks.pop()[1]()
+assert _frame_updates[-1][:3]==(1.0,12.0,7.0)
+assert _frame_updates[-1][3]==diptrace_print.Image.Resampling.BICUBIC
+
+# Panning translates the scene proxy and hit regions without rebuilding geometry.
+_pan=object.__new__(diptrace_print.PCBPrintApp)
+_pan.zoom=1.0; _pan.pan_x=0.0; _pan.pan_y=0.0
+_pan._view_geometry={"pw":600.0,"ph":400.0,"base_pxmm":2.0,"pxmm":2.0,
+                     "page_x":-100.0,"page_y":-50.0,"canvas_w":1000.0,"canvas_h":700.0}
+_pan._preview_hit_regions=[([(10.0,20.0),(30.0,20.0),(30.0,40.0)],"k",False)]
+_pan._pan_state=(0.0,0.0,0.0,0.0)
+_pan_calls=[]; _pan_updates=[]
+_pan.canvas=SimpleNamespace(move=lambda *args:_pan_calls.append(args),configure=lambda **kwargs:None)
+_pan._update_preview_scrollbars=lambda:_pan_updates.append(True)
+_pan._pan_motion(SimpleNamespace(x=20.0,y=15.0))
+assert _pan_calls==[("all",20.0,15.0)]
+assert _pan.pan_x==20.0 and _pan.pan_y==15.0
+assert _pan._view_geometry["page_x"]==-80.0 and _pan._view_geometry["page_y"]==-35.0
+assert _pan._preview_hit_regions[0][0][0]==(30.0,35.0)
+_pan._pan_motion(SimpleNamespace(x=200.0,y=200.0))  # clamp at the sheet edge
+assert _pan.pan_x==100.0 and _pan.pan_y==50.0
+assert _pan_calls[-1]==("all",80.0,35.0) and len(_pan_updates)==2
+print("Fast Canvas pan without scene redraw OK")
 
 # Drag-to-measure ruler records physical millimeters and supports persistent marks.
 _ruler=object.__new__(diptrace_print.PCBPrintApp)

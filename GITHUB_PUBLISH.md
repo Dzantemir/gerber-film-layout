@@ -18,7 +18,7 @@
    python3 package_release.py
    ```
 
-   The resulting ZIP is written to `dist/gerber-film-layout-v1.4.34.zip`. It includes the source, fixture, GitHub templates, documentation, and bundled drag-and-drop files while excluding local caches/build outputs.
+   The resulting ZIP is written to `dist/gerber-film-layout-v1.4.41.zip`. It includes the source, fixture, GitHub templates, documentation, and bundled drag-and-drop files while excluding local caches/build outputs.
 
 ## First push
 
@@ -49,10 +49,10 @@ Replace `USERNAME` with your GitHub account name. Never add a GitHub token or pa
 
    ```bash
    git add -A
-   git commit -m "Release 1.4.34"
-   git tag -a v1.4.34 -m "Gerber Film Layout 1.4.34"
+   git commit -m "Release 1.4.41"
+   git tag -a v1.4.41 -m "Gerber Film Layout 1.4.41"
    git push origin main --tags
    ```
 
-4. On GitHub, open **Releases → Draft a new release**, choose the `v1.4.34` tag, use the matching `CHANGELOG.md` section as the release description, and attach `dist/gerber-film-layout-v1.4.34.zip`.
+4. On GitHub, open **Releases → Draft a new release**, choose the `v1.4.41` tag, use the matching `CHANGELOG.md` section as the release description, and attach `dist/gerber-film-layout-v1.4.41.zip`.
 5. If publishing a Windows executable, build it using `build_windows_exe.bat`, test it on a clean Windows account, and attach it separately. The source ZIP and EXE are separate release assets.

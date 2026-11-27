@@ -1,14 +1,16 @@
 Gerber Film Layout (PCB Print)
-Version: 1.4.34
+Version: 1.4.41
 
 Highlights:
+- Preview uses per-layer indexing and culling; pan, zoom, and layer movement/rotation temporarily use a raster proxy, then restore exact vectors.
+- The sidebar mouse wheel scrolls a tab only when its content exceeds the visible height; short groups and the tab strip stay fixed.
+- Horizontal and vertical preview scrollbars appear automatically when the virtual sheet exceeds the viewport.
 - Added a saved setting to show or hide the preview zoom-control panel from View menu or App settings.
 - Added keyboard shortcuts for file, export, print, zoom, fit-view, ruler, and exit actions; the full list is in Help → Keyboard shortcuts.
 - Added an App-tab option to turn the layer-name hover tooltip on or off; the preference is saved automatically.
 - Drag-and-drop uses bundled TkinterDnD2 with explicit COPY negotiation, so no separate pip install is needed.
 - The active film is marked with a high-contrast blue dashed frame and an ACTIVE label on the sheet preview.
 - File operations and settings are grouped in a compact File menu; ruler and measurement controls are in View.
-- Sidebar tabs stay fixed while each tab's content scrolls independently.
 - Newly enabled layers are placed in nearby free slots in a compact sheet-centered grid.
 - Independent placement and rotation of original and mirrored film copies.
 - Linux CUPS printing requests print-scaling=none for 1:1 output; Windows GDI printing remains available with optional pywin32.

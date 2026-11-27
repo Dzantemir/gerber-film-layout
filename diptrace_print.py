@@ -7,12 +7,18 @@ Gerber parsing/export uses the Python standard library; bundled TkinterDnD2 enab
 from __future__ import annotations
 
 import math
+import heapq
 import os
 import sys
 import json
 import tempfile
 import textwrap
 import webbrowser
+import time
+try:
+    from PIL import Image, ImageColor, ImageDraw, ImageFont, ImageTk
+except ImportError:  # vector preview remains functional without raster interaction support
+    Image = ImageColor = ImageDraw = ImageFont = ImageTk = None
 try:
     import tkinter as tk
     from tkinter import ttk, filedialog, messagebox
@@ -47,6 +53,24 @@ class Primitive:
     fill: bool = False
     hole_d: float = 0.0
     polarity: str = "dark"       # Gerber dark/clear image polarity
+    bounds: Optional[tuple[float, float, float, float]] = field(default=None, init=False, repr=False)
+
+    def __post_init__(self):
+        """Cache conservative source-space bounds for preview viewport culling."""
+        if not self.pts:
+            return
+        if self.kind == "circle" and len(self.pts) >= 2:
+            x, y = self.pts[0]
+            radius = max(abs(self.pts[1][0]), abs(self.hole_d) / 2.0)
+            pad = abs(self.width) / 2.0
+            self.bounds = (x-radius-pad, y-radius-pad, x+radius+pad, y+radius+pad)
+            return
+        xs = [point[0] for point in self.pts]
+        ys = [point[1] for point in self.pts]
+        # Unfilled paths are stroked; include stroke and any rendered center hole
+        # so culling can only produce false positives, never hide visible pixels.
+        pad = (abs(self.width) / 2.0 if not self.fill else 0.0) + abs(self.hole_d) / 2.0
+        self.bounds = (min(xs)-pad, min(ys)-pad, max(xs)+pad, max(ys)+pad)
 
 
 @dataclass
@@ -301,6 +325,57 @@ def transform_xy(x: float, y: float, doc: BoardDoc, key: str,
         # so it can be flipped onto the original and the toner sides meet.
         x = 2.0 * (cx + tr.dx) - x
     return x, y
+
+
+def _make_preview_transform(doc: BoardDoc, key: str, transform: LayerTransform,
+                            mirror_bottom: bool, mirror_alt: bool,
+                            mirror_pair: bool = False):
+    """Precompute the affine transform for the hot preview vertex loop."""
+    minx, miny, maxx, maxy = doc.board_bounds
+    cx, cy = (minx + maxx) / 2.0, (miny + maxy) / 2.0
+    reflect_x = bool(mirror_alt) ^ bool(mirror_bottom and is_bottom_layer(key))
+    tr = transform or LayerTransform()
+    if abs(tr.angle_deg) > 1e-10:
+        angle = math.radians(tr.angle_deg)
+        cosine, sine = math.cos(angle), math.sin(angle)
+    else:
+        cosine, sine = 1.0, 0.0
+    mirror_sum = minx + maxx
+    dx, dy = tr.dx, tr.dy
+    paired = bool(mirror_pair)
+
+    def apply(x, y):
+        if reflect_x:
+            x = mirror_sum - x
+        vx, vy = x-cx, y-cy
+        rx = cx + vx*cosine - vy*sine + dx
+        ry = cy + vx*sine + vy*cosine + dy
+        if paired:
+            rx = 2.0*(cx+dx) - rx
+        return rx, ry
+
+    def undo(rx, ry):
+        if paired:
+            rx = 2.0*(cx+dx) - rx
+        rx -= dx
+        ry -= dy
+        vx, vy = rx-cx, ry-cy
+        x = cx + vx*cosine + vy*sine
+        y = cy - vx*sine + vy*cosine
+        if reflect_x:
+            x = mirror_sum - x
+        return x, y
+
+    apply.inverse = undo
+    return apply
+
+
+def _index_preview_primitives(doc: BoardDoc) -> dict[str, list[tuple[int, Primitive]]]:
+    """Build a stable per-layer index once when a document is loaded."""
+    by_layer={key:[] for key in doc.layer_labels}
+    for index,primitive in enumerate(doc.primitives):
+        by_layer.setdefault(primitive.key,[]).append((index,primitive))
+    return by_layer
 
 
 def profile_layer_key(doc: BoardDoc) -> str:
@@ -626,12 +701,32 @@ class PCBPrintApp:
         self._layer_display_to_key = {}
         self._drag_state = None
         self._preview_hit_regions = []
+        self._preview_primitives_by_layer = {}
         self.preview_scale_mm = 1.0
         self.zoom=1.0
         self.pan_x=0.0
         self.pan_y=0.0
         self._view_geometry=None
         self._pan_state=None
+        self._raster_mode=None
+        self._raster_restore_after=None
+        self._raster_vector_items=[]
+        self._raster_photo_refs=[]
+        self._raster_item_ids=[]
+        self._raster_scene_image=None
+        self._raster_scene_transform=(1.0,0.0,0.0)
+        self._raster_scene_cache=None
+        self._raster_scene_cache_size=None
+        self._raster_cache_after=None
+        self._raster_cache_state=None
+        self._raster_instance_cache={}
+        self._raster_instance_bounds={}
+        self._raster_frame_after=None
+        self._raster_pending_resample=None
+        self._raster_pending_layer_moves={}
+        self._raster_pending_rotation=None
+        self._raster_rendered_transform=(1.0,0.0,0.0)
+        self._raster_layer_items={}
         self.active_layer_var=tk.StringVar(value="")
         self.printer_var=tk.StringVar(value="")
         self.printer_names=[]
@@ -644,9 +739,24 @@ class PCBPrintApp:
         if initial_file and os.path.isfile(initial_file):
             self.load_file(initial_file)
 
+    def _scroll_sidebar_canvas(self,canvas,event):
+        if canvas.winfo_height()<=1:
+            return "break"
+        try:
+            first,last=canvas.yview()
+            if float(last)-float(first)>=0.999:
+                return "break"
+        except (tk.TclError,TypeError,ValueError):
+            return "break"
+        delta=getattr(event,"delta",0)
+        step=(-1 if delta>0 else 1) if delta else (-1 if getattr(event,"num",None)==4 else 1)
+        canvas.yview_scroll(step*2,"units")
+        return "break"
+
     def _build_ui(self):
         self.measure_mode_var=tk.BooleanVar(value=False)
         self.show_zoom_controls_var=tk.BooleanVar(value=True)
+        self.raster_preview_var=tk.BooleanVar(value=True)
         self._build_menubar()
         self.zoom_label=tk.StringVar(value="100%")
         statusbar=ttk.Frame(self.root,padding=(10,2)); statusbar.pack(side="bottom",fill="x")
@@ -682,25 +792,15 @@ class PCBPrintApp:
 
         def _sidebar_wheel(e):
             widget=e.widget
-            canvas=None
             while widget is not None:
                 if widget in self._tab_scroll_canvases:
-                    canvas=widget; break
+                    return self._scroll_sidebar_canvas(widget,e)
+                if widget is left_host or str(widget)==str(left_host):
+                    # The tab strip and fixed controls never scroll the panel.
+                    return "break"
                 try: widget=widget.master
                 except Exception: break
-            if canvas is None:
-                # Keep the notebook tab strip fixed; only the active tab's content scrolls.
-                widget=e.widget
-                while widget is not None:
-                    if widget is left_host or str(widget)==str(left_host):
-                        return "break"
-                    try: widget=widget.master
-                    except Exception: break
-                return None
-            delta=getattr(e,"delta",0)
-            step=(-1 if delta>0 else 1) if delta else (-1 if getattr(e,"num",None)==4 else 1)
-            canvas.yview_scroll(step*2,"units")
-            return "break"
+            return None
         for ev in ("<MouseWheel>","<Button-4>","<Button-5>"):
             self.root.bind_all(ev,_sidebar_wheel,add="+")
 
@@ -837,6 +937,9 @@ class PCBPrintApp:
         ttk.Checkbutton(app_defaults,text="Show layer-name tooltip when hovering over a film",
                         variable=self.show_layer_tooltip_var,
                         command=self._ui_preferences_changed).pack(anchor="w",pady=(0,3))
+        ttk.Checkbutton(app_defaults,text="Use raster preview during pan, zoom, move, and rotation (30 FPS cap)",
+                        variable=self.raster_preview_var,
+                        command=self._raster_preview_setting_changed).pack(anchor="w",pady=(0,3))
         ttk.Checkbutton(app_defaults,text="Show zoom controls on the preview sheet",
                         variable=self.show_zoom_controls_var,
                         command=self._ui_preferences_changed).pack(anchor="w",pady=(0,6))
@@ -852,8 +955,21 @@ class PCBPrintApp:
         ttk.Label(project_info,textvariable=self.status_var,wraplength=345,foreground="#8a4b00",justify="left").pack(fill="x",pady=(4,0))
         ttk.Label(program_tab,text="For true-size output, check printer scaling. When printing an exported PDF, use 100% / Actual size, not Fit to page.",wraplength=345,foreground="#555",justify="left").pack(fill="x",pady=(8,0))
 
-        self.canvas=tk.Canvas(right,bg="#d9dde2",highlightthickness=0)
-        self.canvas.pack(fill="both",expand=True)
+        self.preview_viewport=ttk.Frame(right)
+        self.preview_viewport.pack(fill="both",expand=True)
+        self.preview_viewport.grid_rowconfigure(0,weight=1)
+        self.preview_viewport.grid_columnconfigure(0,weight=1)
+        self.canvas=tk.Canvas(self.preview_viewport,bg="#d9dde2",highlightthickness=0)
+        self.canvas.grid(row=0,column=0,sticky="nsew")
+        self._preview_scrollbar_state=(False,False)
+        self.preview_hscroll=ttk.Scrollbar(self.preview_viewport,orient="horizontal",
+                                           command=lambda *a:self._preview_scroll("x",*a))
+        self.preview_vscroll=ttk.Scrollbar(self.preview_viewport,orient="vertical",
+                                           command=lambda *a:self._preview_scroll("y",*a))
+        self.preview_hscroll.grid(row=1,column=0,sticky="ew")
+        self.preview_hscroll.grid_remove()
+        self.preview_vscroll.grid(row=0,column=1,sticky="ns")
+        self.preview_vscroll.grid_remove()
         self.zoom_controls=ttk.Frame(right,padding=(5,4),relief="ridge",borderwidth=1)
         ttk.Button(self.zoom_controls,text="−",width=3,
                    command=lambda:self._step_zoom(1/1.25)).pack(side="left")
@@ -1138,6 +1254,9 @@ class PCBPrintApp:
             self.status_var.set("Load error")
             messagebox.showerror(APP_NAME,str(e)); return
         self.doc=doc
+        # Index once at file load: redraw only visits primitives belonging to
+        # active output layers instead of rescanning the whole Gerber document.
+        self._preview_primitives_by_layer=_index_preview_primitives(doc)
         self.settings_key=settings_key
         self.file_label.configure(text=display_name)
         self.file_menu.entryconfigure(self.save_settings_menu_index,state="normal")
@@ -1147,8 +1266,11 @@ class PCBPrintApp:
         restored=self._load_board_settings()
         self._board_settings_loaded=restored
         self.info_var.set(f"Format: {doc.source_format}\nBoard size: {doc.width:.3f} × {doc.height:.3f} mm\nObjects: {len(doc.primitives)} · layers: {len(doc.layer_labels)}\nUnits: {doc.units}")
-        self.status_var.set("\n".join(doc.warnings) if doc.warnings else
-                            ("Board settings restored" if restored else f"{doc.source_format}: layers loaded"))
+        status_text="\n".join(doc.warnings) if doc.warnings else (
+            "Board settings restored" if restored else f"{doc.source_format}: layers loaded")
+        if Image is None or ImageTk is None:
+            status_text += "\nInstall Pillow (requirements.txt) to enable fast raster previews during interaction."
+        self.status_var.set(status_text)
         self.zoom=1.0
         self.fit_view()
 
@@ -1171,6 +1293,7 @@ class PCBPrintApp:
             "sync_pair":False, "drag_group":False,
             "grid_visible":False, "grid_spacing":"5", "grid_snap":False,
             "show_layer_tooltip":True, "show_zoom_controls":True,
+            "raster_preview":True,
         }
 
     def _apply_app_defaults(self,data):
@@ -1193,6 +1316,8 @@ class PCBPrintApp:
                  "grid_visible":self.grid_visible_var,"grid_snap":self.grid_snap_var,
                  "show_layer_tooltip":self.show_layer_tooltip_var,
                  "show_zoom_controls":self.show_zoom_controls_var}
+        if hasattr(self,"raster_preview_var"):
+            boolean["raster_preview"]=self.raster_preview_var
         for name,var in boolean.items():
             if name in data: var.set(bool(data[name]))
         self._apply_zoom_controls_visibility()
@@ -1222,10 +1347,22 @@ class PCBPrintApp:
         if controls is None or variable is None:
             return
         if variable.get():
-            controls.place(relx=1.0,rely=1.0,x=-12,y=-12,anchor="se")
+            horizontal,vertical=getattr(self,"_preview_scrollbar_state",(False,False))
+            h_extra=self.preview_hscroll.winfo_reqheight() if horizontal and hasattr(self,"preview_hscroll") else 0
+            v_extra=self.preview_vscroll.winfo_reqwidth() if vertical and hasattr(self,"preview_vscroll") else 0
+            controls.place(relx=1.0,rely=1.0,x=-(12+v_extra),y=-(12+h_extra),anchor="se")
             controls.lift()
         else:
             controls.place_forget()
+
+    def _raster_preview_setting_changed(self):
+        if not self.raster_preview_var.get():
+            self._cancel_raster_frame()
+            self._clear_raster_state()
+            self.redraw()
+        else:
+            self._schedule_raster_scene_cache()
+        self._ui_preferences_changed()
 
     def _ui_preferences_changed(self):
         if not self.show_layer_tooltip_var.get():
@@ -1243,6 +1380,8 @@ class PCBPrintApp:
             if not isinstance(defaults,dict): defaults={}
             defaults["show_layer_tooltip"]=bool(self.show_layer_tooltip_var.get())
             defaults["show_zoom_controls"]=bool(self.show_zoom_controls_var.get())
+            raster_var=getattr(self,"raster_preview_var",None)
+            defaults["raster_preview"]=bool(raster_var.get()) if raster_var is not None else True
             store["defaults"]=defaults
             tmp=path.with_suffix(path.suffix+".tmp")
             tmp.write_text(json.dumps(store,ensure_ascii=False,indent=2),encoding="utf-8")
@@ -1271,6 +1410,7 @@ class PCBPrintApp:
             "grid_snap":bool(self.grid_snap_var.get()),
             "show_layer_tooltip":bool(self.show_layer_tooltip_var.get()),
             "show_zoom_controls":bool(self.show_zoom_controls_var.get()),
+            "raster_preview":bool(self.raster_preview_var.get()) if hasattr(self,"raster_preview_var") else True,
         }
         try:
             path=self._settings_store_path()
@@ -1303,6 +1443,10 @@ class PCBPrintApp:
             tmp.replace(path)
             self.show_layer_tooltip_var.set(True)
             self.show_zoom_controls_var.set(True)
+            if hasattr(self,"raster_preview_var"):
+                self.raster_preview_var.set(True)
+                if getattr(self,"doc",None) and hasattr(self,"canvas"):
+                    self._schedule_raster_scene_cache()
             self._hide_preview_tooltip()
             self._apply_zoom_controls_visibility()
             if not getattr(self,"_board_settings_loaded",False):
@@ -1622,6 +1766,9 @@ class PCBPrintApp:
         self._tooltip_target=None
 
     def _preview_hover(self,event):
+        if getattr(self,"_drag_state",None) or getattr(self,"_pan_state",None):
+            self._hide_preview_tooltip()
+            return
         if not getattr(self,"show_layer_tooltip_var",None) or not self.show_layer_tooltip_var.get():
             self._hide_preview_tooltip()
             return
@@ -1687,6 +1834,8 @@ class PCBPrintApp:
                           "paired":bool(clicked_pair),"mode":"rotate" if rotate else "move",
                           "bounds":self._layout_bounds,"signature":self._tile_signature,
                           "center_sheet":anchor_sheet,"applied_dx":0.0,"applied_dy":0.0}
+        self._hide_preview_tooltip()
+        self._begin_raster_layers(targets,bool(clicked_pair))
         self.canvas.configure(cursor="crosshair" if rotate else "fleur")
 
     def _drag_motion(self,event):
@@ -1694,6 +1843,8 @@ class PCBPrintApp:
             return
         if not self._drag_state or self.preview_scale_mm<=0: return
         state=self._drag_state
+        if getattr(self,"_raster_mode",None)!="layers":
+            self._begin_raster_layers(state["targets"],state.get("paired",False))
         store=self.mirror_transforms if state.get("paired") else self.layer_transforms
         if state["mode"]=="rotate":
             delta_angle=(event.x-state["x"])*0.5
@@ -1705,7 +1856,11 @@ class PCBPrintApp:
                                           base.angle_deg+direction*delta_angle)
             self._layout_bounds=state.get("bounds")
             self._tile_signature=state.get("signature")
-            self._schedule_redraw()
+            if getattr(self,"_raster_mode",None)=="layers":
+                self._queue_raster_layer_rotation(state)
+                self._schedule_vector_restore()
+            else:
+                self._schedule_redraw()
             return
 
         dx=(event.x-state["x"])/self.preview_scale_mm
@@ -1726,9 +1881,17 @@ class PCBPrintApp:
         ddy=dy-state["applied_dy"]
         shift_x=ddx*self.preview_scale_mm
         shift_y=-ddy*self.preview_scale_mm
-        for key in state["targets"]:
-            tag=f"instance::{key}::{int(bool(state['paired']))}"
-            self.canvas.move(tag,shift_x,shift_y)
+        if getattr(self,"_raster_mode",None)=="layers":
+            for key in state["targets"]:
+                tag=f"instance::{key}::{int(bool(state['paired']))}"
+                layer=self._raster_layer_items.get(tag)
+                if layer:
+                    self._queue_raster_layer_move(layer["item"],shift_x,shift_y)
+            self._schedule_vector_restore()
+        else:
+            for key in state["targets"]:
+                tag=f"instance::{key}::{int(bool(state['paired']))}"
+                self.canvas.move(tag,shift_x,shift_y)
         state["applied_dx"]=dx
         state["applied_dy"]=dy
         self._layout_bounds=state.get("bounds")
@@ -2023,12 +2186,116 @@ class PCBPrintApp:
             raise ValueError("Check the frame and registration mark settings.")
         return fw,fo,cs,co,cw
 
+    def _preview_scroll(self,axis,*args):
+        view=getattr(self,"_view_geometry",None)
+        if not view or not args:
+            return "break"
+        horizontal=axis=="x"
+        dim_key="pw" if horizontal else "ph"
+        canvas_key="canvas_w" if horizontal else "canvas_h"
+        page_size=view[dim_key]*view["pxmm"]
+        canvas_size=view[canvas_key]
+        if page_size<=canvas_size:
+            return "break"
+        current=(view["page_x"] if horizontal else view["page_y"])
+        centered=(canvas_size-page_size)/2
+        if args[0]=="moveto":
+            visible_fraction=canvas_size/page_size
+            fraction=max(0.0,min(1.0-visible_fraction,float(args[1])))
+            page_origin=-fraction*page_size
+        elif args[0]=="scroll":
+            units=int(args[1])
+            step=42.0 if len(args)<3 or args[2]=="units" else canvas_size*0.85
+            page_origin=current-units*step
+            page_origin=max(canvas_size-page_size,min(0.0,page_origin))
+        else:
+            return "break"
+        offset=page_origin-centered
+        old_page_x=view["page_x"]
+        old_page_y=view["page_y"]
+        if horizontal:
+            self.pan_x=offset
+        else:
+            self.pan_y=offset
+        self._clamp_view_pan()
+        if not self._begin_raster_scene():
+            self.redraw()
+            return "break"
+        new_page_x=centered+self.pan_x if horizontal else old_page_x
+        new_page_y=centered+self.pan_y if not horizontal else old_page_y
+        dx=new_page_x-old_page_x
+        dy=new_page_y-old_page_y
+        self._move_raster_scene(dx,dy)
+        view["page_x"]+=dx
+        view["page_y"]+=dy
+        self._shift_preview_hit_regions(dx,dy)
+        if self._raster_mode!="scene":
+            self._update_preview_scrollbars()
+        self._schedule_vector_restore()
+        return "break"
+
+    def _update_preview_scrollbars(self):
+        view=getattr(self,"_view_geometry",None)
+        if not view or not hasattr(self,"preview_hscroll"):
+            return
+        page_w=view["pw"]*view["pxmm"]
+        page_h=view["ph"]*view["pxmm"]
+        horizontal=page_w>view["canvas_w"]+0.5
+        vertical=page_h>view["canvas_h"]+0.5
+        previous=getattr(self,"_preview_scrollbar_state",(False,False))
+        if horizontal!=previous[0]:
+            if horizontal: self.preview_hscroll.grid()
+            else: self.preview_hscroll.grid_remove()
+        if vertical!=previous[1]:
+            if vertical: self.preview_vscroll.grid()
+            else: self.preview_vscroll.grid_remove()
+        self._preview_scrollbar_state=(horizontal,vertical)
+        self._apply_zoom_controls_visibility()
+        if horizontal:
+            fraction=view["canvas_w"]/page_w
+            first=max(0.0,min(1.0-fraction,-view["page_x"]/page_w))
+            self.preview_hscroll.set(first,first+fraction)
+        else:
+            self.preview_hscroll.set(0.0,1.0)
+        if vertical:
+            fraction=view["canvas_h"]/page_h
+            first=max(0.0,min(1.0-fraction,-view["page_y"]/page_h))
+            self.preview_vscroll.set(first,first+fraction)
+        else:
+            self.preview_vscroll.set(0.0,1.0)
+
+    def _hide_preview_scrollbars(self):
+        if not hasattr(self,"preview_hscroll"):
+            return
+        if getattr(self,"_preview_scrollbar_state",(False,False))!=(False,False):
+            self.preview_hscroll.grid_remove()
+            self.preview_vscroll.grid_remove()
+            self._preview_scrollbar_state=(False,False)
+        self.preview_hscroll.set(0.0,1.0)
+        self.preview_vscroll.set(0.0,1.0)
+        self._apply_zoom_controls_visibility()
+
     def redraw(self):
         if not hasattr(self,"canvas"):
             return
+        self._cancel_raster_restore()
+        self._cancel_raster_frame()
+        self._cancel_raster_cache()
+        self._raster_scene_cache=None
+        self._raster_scene_cache_size=None
+        self._raster_instance_cache={}
+        self._raster_instance_bounds={}
+        self._raster_mode=None
+        self._raster_vector_items=[]
+        self._raster_photo_refs=[]
+        self._raster_item_ids=[]
+        self._raster_scene_image=None
+        self._raster_layer_items={}
         self.canvas.delete("all")
         self._preview_hit_regions=[]
         if not self.doc:
+            self._view_geometry=None
+            self._hide_preview_scrollbars()
             return
         try:
             settings=self._settings()
@@ -2040,18 +2307,25 @@ class PCBPrintApp:
         if not output:
             self.scale_label.set("Scale: —")
             self.status_var.set("Select at least one layer for preview and printing.")
+            self._view_geometry=None
+            self._hide_preview_scrollbars()
             return
         self._prepare_tile_layout(output,paper,landscape,margin,gap)
         effective=self._effective_transforms(output)
         pair_on=bool(self.mirror_pair_var.get())
+        mirror_bottom=bool(self.mirror_bottom_var.get())
+        mirror_alternates=bool(self.mirror_alt_var.get())
+        negative_mode=bool(self.negative_var.get())
+        frame_enabled=bool(self.frame_var.get())
+        crosses_enabled=bool(self.crosses_var.get())
         active_key=self._active_key()
         active_pair=bool(self.active_mirror_copy_var.get() and pair_on)
         # Manual X/Y placement is deliberately excluded from the page-centering
         # bounds, but it must be included in viewport culling or a moved film can
         # be incorrectly discarded when zooming in.
         visibility_bounds=compute_layout_bounds(
-            self.doc,output,effective,self.mirror_bottom_var.get(),self.negative_var.get(),
-            self.frame_var.get(),fw,self.crosses_var.get(),cs,co,fo,pair_on)
+            self.doc,output,effective,mirror_bottom,negative_mode,
+            frame_enabled,fw,crosses_enabled,cs,co,fo,pair_on)
         copies_grid_unused=bool(len(output)>1 or pair_on)
         entry_state="disabled" if copies_grid_unused else "normal"
         self.cols_widget.configure(state=entry_state); self.rows_widget.configure(state=entry_state)
@@ -2061,8 +2335,8 @@ class PCBPrintApp:
                                  else "The N×M grid repeats one selected layer."))
         layout_bounds=self._layout_bounds or compute_layout_bounds(
             self.doc,output,self._effective_transforms(output,False),
-            self.mirror_bottom_var.get(),self.negative_var.get(),
-            self.frame_var.get(),fw,self.crosses_var.get(),cs,co,fo,pair_on)
+            mirror_bottom,negative_mode,
+            frame_enabled,fw,crosses_enabled,cs,co,fo,pair_on)
         if len(output)>1 or pair_on:
             cols=rows=1
         center=((layout_bounds[0]+layout_bounds[2])/2,
@@ -2084,6 +2358,8 @@ class PCBPrintApp:
         except Exception as e:
             self.scale_label.set("Scale: does not fit")
             self.status_var.set(str(e))
+            self._view_geometry=None
+            self._hide_preview_scrollbars()
             return
         preview_grid_w=cols*bw+(cols-1)*gap
         preview_grid_h=rows*bh+(rows-1)*gap
@@ -2140,22 +2416,36 @@ class PCBPrintApp:
         guide_key=key
         preview_instances=[(k,paired) for k in sorted(output)
                            for paired in ((False,True) if pair_on else (False,))]
-        visible_primitives=[(p,paired) for p in self.doc.primitives if p.key in output and p.pts
-                            for paired in ((False,True) if pair_on else (False,))]
+        primitives_by_layer=getattr(self,"_preview_primitives_by_layer",None)
+        if primitives_by_layer is None:
+            # Defensive fallback for tests/legacy callers that assign doc directly.
+            primitives_by_layer=_index_preview_primitives(self.doc)
+            self._preview_primitives_by_layer=primitives_by_layer
         minx,miny,maxx,maxy=self.doc.board_bounds
         for row in range(rows):
             for col in range(cols):
                 ox=page_x+x0*pxmm+col*(bw+gap)*scale*pxmm
                 oy=page_y+ph*pxmm-(y0+row*(bh+gap)*scale)*pxmm
-                mirror_copy=self.mirror_alt_var.get() and (col%2==1)
+                mirror_copy=mirror_alternates and (col%2==1)
                 # Skip a copy only when its actual (manually transformed) bounds
                 # are outside the viewport. Page bounds intentionally omit manual offsets.
                 if not _bounds_visible_on_canvas(visibility_bounds,ox,oy,
                                                  scale*pxmm,cw_canvas,ch_canvas):
                     continue
+                preview_transformers={}
+                def get_preview_transform(layer_key,paired=False):
+                    cache_key=(layer_key,bool(paired))
+                    transformer=preview_transformers.get(cache_key)
+                    if transformer is None:
+                        transformer=_make_preview_transform(
+                            self.doc,layer_key,
+                            effective.get((layer_key,bool(paired)),LayerTransform()),
+                            mirror_bottom,mirror_copy,paired)
+                        preview_transformers[cache_key]=transformer
+                    return transformer
+
                 def map_preview(x,y,layer_key=guide_key,paired=False):
-                    tx,ty=transform_xy(x,y,self.doc,layer_key,effective,
-                                       self.mirror_bottom_var.get(),mirror_copy,paired)
+                    tx,ty=get_preview_transform(layer_key,paired)(x,y)
                     return ox+tx*scale*pxmm,oy-ty*scale*pxmm
 
                 # Hit-testing follows the transformed board outline/bounds, so
@@ -2164,7 +2454,7 @@ class PCBPrintApp:
                     hit_poly=[map_preview(x,y,hit_key,hit_pair) for x,y in
                               ((minx,miny),(maxx,miny),(maxx,maxy),(minx,maxy))]
                     self._preview_hit_regions.append((hit_poly,hit_key,hit_pair))
-                    if self.frame_var.get() and fw>0:
+                    if frame_enabled and fw>0:
                         frame_extent=fo+fw
                         frame_poly=[map_preview(x,y,hit_key,hit_pair) for x,y in
                             ((minx-frame_extent,miny-frame_extent),
@@ -2175,58 +2465,85 @@ class PCBPrintApp:
 
                 # For a negative image the background is a separate board-area
                 # fill. The optional registration frame is outside this area.
-                if self.negative_var.get():
+                if negative_mode:
                     for bgkey,paired in preview_instances:
                         bg=[map_preview(minx,miny,bgkey,paired),map_preview(maxx,miny,bgkey,paired),
                             map_preview(maxx,maxy,bgkey,paired),map_preview(minx,maxy,bgkey,paired)]
                         self.canvas.create_polygon(*bg,fill="#080808",outline="",tags=("mask_background",f"layer::{bgkey}",f"instance::{bgkey}::{int(paired)}"))
 
-                for p,paired in visible_primitives:
-                    white=primitive_is_white(p,self.negative_var.get())
-                    color="#ffffff" if white else "#080808"
-                    # In normal preview clear-polarity areas erase to the white page.
-                    tags=("primitive",f"layer::{p.key}",f"instance::{p.key}::{int(paired)}")
-                    if p.kind=="circle":
-                        cx,cy=p.pts[0]
-                        r=abs(p.pts[1][0])
-                        x,y=map_preview(cx,cy,p.key,paired)
-                        rr=r*scale*pxmm
-                        self.canvas.create_oval(x-rr,y-rr,x+rr,y+rr,
-                            outline=color,fill=color if p.fill else "",
-                            width=max(1,p.width*scale*pxmm),tags=tags)
-                        if p.hole_d>0:
-                            hr=p.hole_d/2*scale*pxmm
-                            hole_color="#080808" if color=="#ffffff" else "#ffffff"
-                            self.canvas.create_oval(x-hr,y-hr,x+hr,y+hr,
-                                outline=hole_color,fill=hole_color,tags=tags)
-                    else:
-                        coords=[]
-                        for x,y in p.pts:
-                            xx,yy=map_preview(x,y,p.key,paired)
-                            coords.extend((xx,yy))
-                        xs_=coords[0::2]; ys_=coords[1::2]
-                        if xs_ and (max(xs_)<-20 or min(xs_)>cw_canvas+20 or max(ys_)<-20 or min(ys_)>ch_canvas+20):
-                            continue
-                        if len(coords)>=4:
-                            if p.fill:
-                                self.canvas.create_polygon(*coords,outline=color,fill=color,
-                                                           width=1,tags=tags)
-                                if p.hole_d>0:
-                                    cx=sum(x for x,y in p.pts)/len(p.pts)
-                                    cy=sum(y for x,y in p.pts)/len(p.pts)
-                                    xx,yy=map_preview(cx,cy,p.key,paired)
-                                    rr=p.hole_d/2*scale*pxmm
-                                    hole_color="#080808" if color=="#ffffff" else "#ffffff"
-                                    self.canvas.create_oval(xx-rr,yy-rr,xx+rr,yy+rr,
-                                        outline=hole_color,fill=hole_color,tags=tags)
-                            else:
-                                self.canvas.create_line(*coords,fill=color,
-                                    width=max(1,p.width*scale*pxmm),joinstyle="round",capstyle="round",tags=tags)
+                viewport_scale=scale*pxmm
+                screen_view_corners=((-20.0,-20.0),(cw_canvas+20.0,-20.0),
+                                     (cw_canvas+20.0,ch_canvas+20.0),(-20.0,ch_canvas+20.0))
+                source_views={}
+                for pkey,paired in preview_instances:
+                    transformer=get_preview_transform(pkey,paired)
+                    source_view=[]
+                    for screen_x,screen_y in screen_view_corners:
+                        output_x=(screen_x-ox)/viewport_scale
+                        output_y=(oy-screen_y)/viewport_scale
+                        source_view.append(transformer.inverse(output_x,output_y))
+                    source_views[(pkey,paired)]=(min(point[0] for point in source_view),
+                        min(point[1] for point in source_view),max(point[0] for point in source_view),
+                        max(point[1] for point in source_view))
+
+                # Merge the indexed per-layer lists by original document order.
+                # This retains exact Gerber compositing when users overlap tiles.
+                layer_lists=[primitives_by_layer.get(pkey,()) for pkey in sorted(output)]
+                for _source_index,p in heapq.merge(*layer_lists,key=lambda item:item[0]):
+                    if not p.pts:
+                        continue
+                    bounds=p.bounds
+                    for paired in ((False,True) if pair_on else (False,)):
+                        view_minx,view_miny,view_maxx,view_maxy=source_views[(p.key,paired)]
+                        if bounds is not None:
+                            bx0,by0,bx1,by1=bounds
+                            if (bx1<view_minx or bx0>view_maxx or
+                                    by1<view_miny or by0>view_maxy):
+                                continue
+                        white=primitive_is_white(p,negative_mode)
+                        color="#ffffff" if white else "#080808"
+                        tags=("primitive",f"layer::{p.key}",f"instance::{p.key}::{int(paired)}")
+                        if p.kind=="circle":
+                            cx,cy=p.pts[0]
+                            r=abs(p.pts[1][0])
+                            x,y=map_preview(cx,cy,p.key,paired)
+                            rr=r*scale*pxmm
+                            self.canvas.create_oval(x-rr,y-rr,x+rr,y+rr,
+                                outline=color,fill=color if p.fill else "",
+                                width=max(1,p.width*scale*pxmm),tags=tags)
+                            if p.hole_d>0:
+                                hr=p.hole_d/2*scale*pxmm
+                                hole_color="#080808" if color=="#ffffff" else "#ffffff"
+                                self.canvas.create_oval(x-hr,y-hr,x+hr,y+hr,
+                                    outline=hole_color,fill=hole_color,tags=tags)
+                        else:
+                            coords=[]
+                            for x,y in p.pts:
+                                xx,yy=map_preview(x,y,p.key,paired)
+                                coords.extend((xx,yy))
+                            xs_=coords[0::2]; ys_=coords[1::2]
+                            if xs_ and (max(xs_)<-20 or min(xs_)>cw_canvas+20 or max(ys_)<-20 or min(ys_)>ch_canvas+20):
+                                continue
+                            if len(coords)>=4:
+                                if p.fill:
+                                    self.canvas.create_polygon(*coords,outline=color,fill=color,
+                                                               width=1,tags=tags)
+                                    if p.hole_d>0:
+                                        cx=sum(x for x,y in p.pts)/len(p.pts)
+                                        cy=sum(y for x,y in p.pts)/len(p.pts)
+                                        xx,yy=map_preview(cx,cy,p.key,paired)
+                                        rr=p.hole_d/2*scale*pxmm
+                                        hole_color="#080808" if color=="#ffffff" else "#ffffff"
+                                        self.canvas.create_oval(xx-rr,yy-rr,xx+rr,yy+rr,
+                                            outline=hole_color,fill=hole_color,tags=tags)
+                                else:
+                                    self.canvas.create_line(*coords,fill=color,
+                                        width=max(1,p.width*scale*pxmm),joinstyle="round",capstyle="round",tags=tags)
 
                 # A true outline-only frame outside the board extents. It never
                 # fills the interior and remains visible against a negative field.
                 for pkey,paired in preview_instances:
-                    if self.frame_var.get() and fw>0:
+                    if frame_enabled and fw>0:
                         frame_off=fo+fw/2
                         frame=[map_preview(minx-frame_off,miny-frame_off,pkey,paired),map_preview(maxx+frame_off,miny-frame_off,pkey,paired),
                                map_preview(maxx+frame_off,maxy+frame_off,pkey,paired),map_preview(minx-frame_off,maxy+frame_off,pkey,paired)]
@@ -2235,19 +2552,9 @@ class PCBPrintApp:
                         self.canvas.create_line(*coords,fill="#000000",
                             width=max(1,fw*scale*pxmm),joinstyle="miter",tags=("frame",f"layer::{pkey}",f"instance::{pkey}::{int(paired)}"))
 
-                    if self.crosses_var.get():
-                        mark_off=co+(fo+fw if self.frame_var.get() and fw>0 else 0.0)
-                        centers=[(minx-mark_off,miny-mark_off),(maxx+mark_off,miny-mark_off),
-                                 (minx-mark_off,maxy+mark_off),(maxx+mark_off,maxy+mark_off)]
-                        for cx,cy in centers:
-                            for x1,y1,x2,y2 in _cross_points(cx,cy,cs):
-                                X1,Y1=map_preview(x1,y1,pkey,paired); X2,Y2=map_preview(x2,y2,pkey,paired)
-                                self.canvas.create_line(X1,Y1,X2,Y2,fill="#000000",
-                                    width=max(1,cw*scale*pxmm),tags=("registration",f"layer::{pkey}",f"instance::{pkey}::{int(paired)}"))
-
                     if pkey==active_key and paired==active_pair:
-                        frame_clear=(fo+fw) if self.frame_var.get() and fw>0 else 0.0
-                        cross_clear=(co+frame_clear+cs/2+cw/2) if self.crosses_var.get() else 0.0
+                        frame_clear=(fo+fw) if frame_enabled and fw>0 else 0.0
+                        cross_clear=(co+frame_clear+cs/2+cw/2) if crosses_enabled else 0.0
                         selection_extent=max(frame_clear,cross_clear,0.6)
                         outline=[map_preview(minx-selection_extent,miny-selection_extent,pkey,paired),
                                  map_preview(maxx+selection_extent,miny-selection_extent,pkey,paired),
@@ -2276,10 +2583,25 @@ class PCBPrintApp:
                                 badge_box[0]-4,badge_box[1]-2,badge_box[2]+4,badge_box[3]+2,
                                 fill="#0878e8",outline="#0878e8",tags=selection_tags)
                             self.canvas.tag_lower(badge_rect,text_id)
+                # Draw registration marks after the active white selection halo,
+                # so its contrast stroke cannot leave a white patch across a mark.
+                for pkey,paired in preview_instances:
+                    if crosses_enabled:
+                        mark_off=co+(fo+fw if frame_enabled and fw>0 else 0.0)
+                        centers=[(minx-mark_off,miny-mark_off),(maxx+mark_off,miny-mark_off),
+                                 (minx-mark_off,maxy+mark_off),(maxx+mark_off,maxy+mark_off)]
+                        for cx,cy in centers:
+                            for x1,y1,x2,y2 in _cross_points(cx,cy,cs):
+                                X1,Y1=map_preview(x1,y1,pkey,paired); X2,Y2=map_preview(x2,y2,pkey,paired)
+                                self.canvas.create_line(X1,Y1,X2,Y2,fill="#000000",
+                                    width=max(1,cw*scale*pxmm),tags=("registration",f"layer::{pkey}",f"instance::{pkey}::{int(paired)}"))
+
         self.canvas.create_text(page_x+8,page_y+8,anchor="nw",
             text=f"{paper}  |  {self.doc.width:.2f} × {self.doc.height:.2f} mm  |  {cols} × {rows}",
             fill="#a0a5ab",font=("Segoe UI",8))
         self._draw_measurement()
+        self._update_preview_scrollbars()
+        self._schedule_raster_scene_cache()
 
     def _grid_spacing(self):
         try:
@@ -2406,6 +2728,25 @@ class PCBPrintApp:
         self.pan_y=0.0
         self.redraw()
 
+    def _clamp_view_pan(self):
+        view=getattr(self,"_view_geometry",None)
+        if not view:
+            return
+        page_w=view["pw"]*view["base_pxmm"]*self.zoom
+        page_h=view["ph"]*view["base_pxmm"]*self.zoom
+        center_x=(view["canvas_w"]-page_w)/2
+        center_y=(view["canvas_h"]-page_h)/2
+        page_x=center_x+self.pan_x
+        page_y=center_y+self.pan_y
+        min_x=min(0.0,view["canvas_w"]-page_w)
+        max_x=max(0.0,view["canvas_w"]-page_w)
+        min_y=min(0.0,view["canvas_h"]-page_h)
+        max_y=max(0.0,view["canvas_h"]-page_h)
+        page_x=max(min_x,min(max_x,page_x))
+        page_y=max(min_y,min(max_y,page_y))
+        self.pan_x=page_x-center_x
+        self.pan_y=page_y-center_y
+
     def _step_zoom(self,factor):
         if self.canvas.winfo_width()<=1:
             return
@@ -2418,33 +2759,595 @@ class PCBPrintApp:
         return "break"
 
     def _zoom_at(self,factor,x,y):
+        if self._raster_mode and self._raster_mode!="scene":
+            self._restore_vector_preview()
         old=self._view_geometry
         old_zoom=self.zoom
         new_zoom=max(0.10,min(8.0,self.zoom*factor))
         if abs(new_zoom-old_zoom)<1e-12:
             return
-        if old:
-            old_scale=old["pxmm"]
-            if old_scale>0:
-                anchor_x=(x-old["page_x"])/old_scale
-                anchor_y=(y-old["page_y"])/old_scale
-                self.zoom=new_zoom
-                cw=max(1,self.canvas.winfo_width())
-                ch=max(1,self.canvas.winfo_height())
-                pw=old["pw"]; ph=old["ph"]
-                base=old["base_pxmm"]
-                new_scale=base*self.zoom
-                new_page_x=(cw-pw*new_scale)/2
-                new_page_y=(ch-ph*new_scale)/2
-                self.pan_x=x-anchor_x*new_scale-new_page_x
-                self.pan_y=y-anchor_y*new_scale-new_page_y
-            else:
-                self.zoom=new_zoom
-        else:
+        if not old or old.get("pxmm",0)<=0:
             self.zoom=new_zoom
-        self.redraw()
+            self.redraw()
+            return
+        if not self._begin_raster_scene():
+            self.zoom=new_zoom
+            self.redraw()
+            return
+
+        old_page_x,old_page_y=old["page_x"],old["page_y"]
+        old_scale=old["pxmm"]
+        anchor_x=(x-old_page_x)/old_scale
+        anchor_y=(y-old_page_y)/old_scale
+        self.zoom=new_zoom
+        cw=max(1,self.canvas.winfo_width())
+        ch=max(1,self.canvas.winfo_height())
+        pw=old["pw"]; ph=old["ph"]
+        base=old["base_pxmm"]
+        new_scale=base*self.zoom
+        centered_x=(cw-pw*new_scale)/2
+        centered_y=(ch-ph*new_scale)/2
+        self.pan_x=x-anchor_x*new_scale-centered_x
+        self.pan_y=y-anchor_y*new_scale-centered_y
+        self._clamp_view_pan()
+        new_page_x=centered_x+self.pan_x
+        new_page_y=centered_y+self.pan_y
+        direct_page_x=x+(old_page_x-x)*(new_zoom/old_zoom)
+        direct_page_y=y+(old_page_y-y)*(new_zoom/old_zoom)
+        correction_x=new_page_x-direct_page_x
+        correction_y=new_page_y-direct_page_y
+        ratio=new_zoom/old_zoom
+        if not self._rescale_raster_scene(ratio,x,y,correction_x,correction_y):
+            self.redraw()
+            return
+        old_hit_regions=getattr(self,"_preview_hit_regions",())
+        for polygon,_key,_paired in old_hit_regions:
+            for index,(px,py) in enumerate(polygon):
+                polygon[index]=(x+(px-x)*ratio+correction_x,
+                                y+(py-y)*ratio+correction_y)
+        old["pxmm"]=new_scale
+        old["page_x"]=new_page_x
+        old["page_y"]=new_page_y
+        old["canvas_w"]=cw
+        old["canvas_h"]=ch
+        self.preview_scale_mm*=ratio
+        if hasattr(self,"zoom_label"):
+            self.zoom_label.set(f"{self.zoom*100:.0f}%")
+        self._update_preview_scrollbars()
+        self._schedule_vector_restore(220)
+
+    def _raster_color(self,value):
+        if not value:
+            return None
+        try:
+            return ImageColor.getcolor(value,"RGBA")
+        except Exception:
+            return None
+
+    def _raster_font(self,item,options):
+        size=9
+        bold=False
+        family="Arial"
+        try:
+            import tkinter.font as tkfont
+            actual=tkfont.Font(root=self.canvas,font=options.get("font",("TkDefaultFont",9))).actual()
+            family=actual.get("family",family)
+            size=max(6,abs(int(actual.get("size",9))))
+            bold=actual.get("weight")=="bold"
+        except Exception:
+            pass
+        candidates=[]
+        family_key=family.lower().replace(" ","")
+        if sys.platform.startswith("win"):
+            base=Path(os.environ.get("WINDIR",r"C:\\Windows"))/"Fonts"
+            candidates += [base/({"segoeui":"segoeui.ttf","arial":"arial.ttf"}.get(family_key,"arial.ttf")),
+                           base/("arialbd.ttf" if bold else "arial.ttf")]
+        elif sys.platform=="darwin":
+            candidates += [Path("/System/Library/Fonts/Supplemental/Arial.ttf"),
+                           Path("/System/Library/Fonts/Supplemental/Arial Bold.ttf") if bold else Path("/System/Library/Fonts/Supplemental/Arial.ttf")]
+        else:
+            candidates += [Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+                           Path("/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf")]
+        for candidate in candidates:
+            try:
+                if candidate.is_file():
+                    return ImageFont.truetype(str(candidate),size=size)
+            except Exception:
+                pass
+        try:
+            return ImageFont.load_default(size=size)
+        except TypeError:
+            return ImageFont.load_default()
+
+    def _draw_raster_miter_line(self,draw,points,color,width):
+        if len(points)<2:
+            return
+        closed=len(points)>2 and points[0]==points[-1]
+        vertices=points[:-1] if closed else points
+        pairs=list(zip(points,points[1:]))
+        for first,second in pairs:
+            draw.line((first,second),fill=color,width=width)
+        # Tk's miter join extends the outside corner to the intersection of the
+        # two offset strokes. Add that wedge instead of PIL's rounded default.
+        indices=range(len(vertices)) if closed else range(1,len(vertices)-1)
+        radius=max(0.5,width/2.0)
+        for index in indices:
+            vertex=vertices[index]
+            previous=vertices[(index-1)%len(vertices)]
+            following=vertices[(index+1)%len(vertices)]
+            len1=math.dist(previous,vertex); len2=math.dist(vertex,following)
+            if len1<1e-9 or len2<1e-9:
+                continue
+            d1=((vertex[0]-previous[0])/len1,(vertex[1]-previous[1])/len1)
+            d2=((following[0]-vertex[0])/len2,(following[1]-vertex[1])/len2)
+            cross=d1[0]*d2[1]-d1[1]*d2[0]
+            if abs(cross)<1e-9:
+                continue
+            sign=-1.0 if cross>0 else 1.0
+            n1=(-d1[1]*sign,d1[0]*sign)
+            n2=(-d2[1]*sign,d2[0]*sign)
+            p1=(vertex[0]+n1[0]*radius,vertex[1]+n1[1]*radius)
+            p2=(vertex[0]+n2[0]*radius,vertex[1]+n2[1]*radius)
+            t=((p2[0]-p1[0])*d2[1]-(p2[1]-p1[1])*d2[0])/cross
+            miter=(p1[0]+t*d1[0],p1[1]+t*d1[1])
+            if math.dist(vertex,miter)<=max(width*10.0,1.0):
+                draw.polygon((vertex,p1,miter,p2),fill=color)
+
+    def _draw_raster_item(self,draw,item,options,kind=None,coords=None,bbox=None):
+        if kind is None:
+            kind=self.canvas.type(item)
+        if coords is None:
+            coords=self.canvas.coords(item) or []
+        if not coords:
+            return
+        pts=[(float(coords[i]),float(coords[i+1])) for i in range(0,len(coords)-1,2)]
+        if not pts:
+            return
+        fill=self._raster_color(options.get("fill",""))
+        outline=self._raster_color(options.get("outline",""))
+        try:
+            width=max(1,int(round(float(options.get("width",1) or 1))))
+        except (TypeError,ValueError):
+            width=1
+        if kind=="line":
+            color=fill or outline
+            if color:
+                join=(options.get("joinstyle","") or "round").lower()
+                cap=(options.get("capstyle","") or "butt").lower()
+                if join=="miter":
+                    self._draw_raster_miter_line(draw,pts,color,width)
+                else:
+                    try:
+                        draw.line(pts,fill=color,width=width,joint="curve" if join in ("round","curve") else None)
+                    except TypeError:
+                        draw.line(pts,fill=color,width=width)
+                if cap=="round" and len(pts)>=2 and pts[0]!=pts[-1]:
+                    radius=width/2.0
+                    for cx,cy in (pts[0],pts[-1]):
+                        draw.ellipse((cx-radius,cy-radius,cx+radius,cy+radius),fill=color)
+        elif kind in ("polygon","rectangle","oval"):
+            xy=[v for point in pts for v in point]
+            if kind=="polygon":
+                if fill: draw.polygon(pts,fill=fill)
+                if outline: draw.line(pts+[pts[0]],fill=outline,width=width,joint="curve")
+            elif kind=="rectangle":
+                box=(min(x for x,y in pts),min(y for x,y in pts),max(x for x,y in pts),max(y for x,y in pts))
+                draw.rectangle(box,fill=fill,outline=outline,width=width)
+            else:
+                box=(min(x for x,y in pts),min(y for x,y in pts),max(x for x,y in pts),max(y for x,y in pts))
+                draw.ellipse(box,fill=fill,outline=outline,width=width)
+        elif kind=="text":
+            text=options.get("text","")
+            color=fill or outline
+            if not text or not color:
+                return
+            if bbox is False:
+                box=None
+            elif bbox is not None:
+                box=bbox
+            else:
+                try:
+                    box=self.canvas.bbox(item)
+                except Exception:
+                    box=None
+            if box:
+                x,y=box[0],box[1]
+            else:
+                x,y=pts[0]
+            font=self._raster_font(item,options)
+            justify=options.get("justify","left") or "left"
+            draw.multiline_text((x,y),text,font=font,fill=color,spacing=1,align=justify)
+
+    def _snapshot_canvas(self,include_instances=None,exclude_instances=()):
+        if Image is None or ImageDraw is None:
+            return None
+        width=max(1,int(self.canvas.winfo_width()))
+        height=max(1,int(self.canvas.winfo_height()))
+        image=Image.new("RGBA",(width,height),(0,0,0,0))
+        draw=ImageDraw.Draw(image)
+        include=set(include_instances or ())
+        exclude=set(exclude_instances or ())
+        for item in self.canvas.find_all():
+            try:
+                tags=set(self.canvas.gettags(item))
+                instances={tag for tag in tags if tag.startswith("instance::")}
+                if include and not instances.intersection(include):
+                    continue
+                if instances.intersection(exclude):
+                    continue
+                options=self.canvas.itemconfigure(item)
+                options={key:value[-1] if isinstance(value,(tuple,list)) and value else value
+                         for key,value in options.items()}
+                self._draw_raster_item(draw,item,options)
+            except Exception:
+                # Unsupported or concurrently deleted Canvas item: skip it in
+                # the temporary proxy; the exact vector scene is never changed.
+                continue
+        return image
+
+    def _install_raster_images(self,images,mode):
+        if not images:
+            return False
+        photos=[]
+        try:
+            for image,_x,_y,_tags in images:
+                photos.append(ImageTk.PhotoImage(image,master=self.canvas))
+        except Exception:
+            return False
+        self._raster_vector_items=list(self.canvas.find_all())
+        self._raster_photo_refs=[]
+        self._raster_item_ids=[]
+        try:
+            self.canvas.itemconfigure("all",state="hidden")
+            for (image,x,y,tags),photo in zip(images,photos):
+                item=self.canvas.create_image(x,y,anchor="nw",image=photo,tags=tags)
+                self._raster_photo_refs.append(photo)
+                self._raster_item_ids.append(item)
+        except Exception:
+            for item in self._raster_item_ids:
+                try: self.canvas.delete(item)
+                except Exception: pass
+            for item in self._raster_vector_items:
+                try: self.canvas.itemconfigure(item,state="normal")
+                except Exception: pass
+            self._raster_vector_items=[]
+            self._raster_photo_refs=[]
+            self._raster_item_ids=[]
+            return False
+        self._raster_mode=mode
+        return True
+
+    def _begin_raster_scene(self):
+        if not hasattr(self,"canvas"):
+            return False
+        if getattr(self,"_raster_mode",None)=="scene":
+            return True
+        enabled=getattr(self,"raster_preview_var",None)
+        if Image is None or ImageTk is None or (enabled is not None and not enabled.get()):
+            return False
+        if getattr(self,"_raster_mode",None):
+            self._clear_raster_state()
+            self.redraw()
+        try:
+            size=(self.canvas.winfo_width(),self.canvas.winfo_height())
+        except Exception:
+            return False
+        cached=getattr(self,"_raster_scene_cache",None)
+        if cached is None or getattr(self,"_raster_scene_cache_size",None)!=size:
+            # Never serialize thousands of Tk items on mouse-down. Keep the
+            # vectors responsive and discard a partial cache that could capture
+            # a mixture of pre- and post-motion coordinates.
+            self._cancel_raster_cache()
+            return False
+        self._cancel_raster_cache()
+        snapshot=cached.copy()
+        if not self._install_raster_images([(snapshot,0,0,("raster_preview",))],"scene"):
+            return False
+        self._raster_scene_image=snapshot
+        self._raster_scene_transform=(1.0,0.0,0.0)
+        self._raster_rendered_transform=(1.0,0.0,0.0)
+        self._raster_pending_resample=None
+        return True
+
+    def _begin_raster_layers(self,keys,paired):
+        enabled=getattr(self,"raster_preview_var",None)
+        if Image is None or ImageTk is None or not hasattr(self,"canvas") or (enabled is not None and not enabled.get()):
+            return False
+        try:
+            size=(self.canvas.winfo_width(),self.canvas.winfo_height())
+        except Exception:
+            return False
+        scene=getattr(self,"_raster_scene_cache",None)
+        if scene is None or getattr(self,"_raster_scene_cache_size",None)!=size:
+            # A live layer drag changes Canvas coordinates; never finish a
+            # partially captured cache from a mixture of positions.
+            self._cancel_raster_cache()
+            return False
+        self._cancel_raster_cache()
+        instance_tags=[f"instance::{key}::{int(bool(paired))}" for key in keys]
+        base=scene.copy()
+        base_draw=ImageDraw.Draw(base)
+        images=[(base,0,0,("raster_preview","raster_base"))]
+        layer_sources={}
+        for key,tag in zip(keys,instance_tags):
+            layer=self._raster_instance_cache.get(tag)
+            bbox=self._raster_instance_bounds.get(tag)
+            if layer is None or bbox is None:
+                continue
+            # Films occupy separate sheet tiles. Restore the exposed source tile
+            # to paper white in the temporary base, then composite the moving
+            # raster layer over it.
+            x0=max(0,bbox[0]); y0=max(0,bbox[1])
+            x1=min(base.width-1,bbox[2]); y1=min(base.height-1,bbox[3])
+            if x1>=x0 and y1>=y0:
+                base_draw.rectangle((x0,y0,x1,y1),fill=(255,255,255,255))
+            pad=3
+            left=max(0,bbox[0]-pad); top=max(0,bbox[1]-pad)
+            right=min(layer.width,bbox[2]+pad); bottom=min(layer.height,bbox[3]+pad)
+            cropped=layer.crop((left,top,right,bottom))
+            current_transform=self._manual_transform(key,paired)
+            layer_sources[tag]={"image":cropped,"origin":(left,top),
+                                "center":self._instance_screen_center(key,paired),
+                                "base_angle":current_transform.angle_deg}
+            images.append((cropped,left,top,("raster_preview","raster_layer",tag)))
+        if len(images)<2:
+            return False
+        if not self._install_raster_images(images,"layers"):
+            return False
+        self._raster_layer_items={}
+        # Items are created in the same order as images; base occupies index 0.
+        for offset,(tag,source) in enumerate(layer_sources.items(),1):
+            self._raster_layer_items[tag]={"item":self._raster_item_ids[offset],
+                                           "source":source["image"],
+                                           "center":source["center"],
+                                           "origin":source["origin"],
+                                           "base_angle":source["base_angle"],
+                                           "photo":self._raster_photo_refs[offset]}
+        return True
+
+    def _instance_screen_center(self,key,paired):
+        for polygon,layer,is_pair in reversed(getattr(self,"_preview_hit_regions",())):
+            if layer==key and bool(is_pair)==bool(paired) and polygon:
+                return (sum(x for x,y in polygon)/len(polygon),
+                        sum(y for x,y in polygon)/len(polygon))
+        view=getattr(self,"_view_geometry",None) or {}
+        return (view.get("canvas_w",1)/2,view.get("canvas_h",1)/2)
+
+    def _cancel_raster_frame(self):
+        pending=getattr(self,"_raster_frame_after",None)
+        if pending is not None:
+            try: self.root.after_cancel(pending)
+            except Exception: pass
+        self._raster_frame_after=None
+        self._raster_pending_resample=None
+        self._raster_pending_layer_moves={}
+        self._raster_pending_rotation=None
+
+    def _queue_raster_frame(self,resample=None):
+        if self._raster_mode=="scene":
+            if resample is not None and (self._raster_pending_resample is None or
+                    resample==Image.Resampling.BICUBIC):
+                self._raster_pending_resample=resample
+        if self._raster_frame_after is None:
+            self._raster_frame_after=self.root.after(33,self._render_pending_raster_frame)
+
+    def _queue_raster_layer_move(self,item,dx,dy):
+        old=self._raster_pending_layer_moves.get(item,(0.0,0.0))
+        self._raster_pending_layer_moves[item]=(old[0]+dx,old[1]+dy)
+        self._queue_raster_frame()
+
+    def _queue_raster_layer_rotation(self,state):
+        self._raster_pending_rotation=state
+        self._queue_raster_frame()
+
+    def _render_pending_raster_frame(self):
+        self._raster_frame_after=None
+        if self._raster_mode=="scene":
+            factor,left,top=self._raster_scene_transform
+            resample=self._raster_pending_resample or Image.Resampling.NEAREST
+            self._raster_pending_resample=None
+            self._render_raster_scene(factor,left,top,resample)
+            self._update_preview_scrollbars()
+        elif self._raster_mode=="layers":
+            moves=self._raster_pending_layer_moves
+            self._raster_pending_layer_moves={}
+            for item,(dx,dy) in moves.items():
+                self.canvas.move(item,dx,dy)
+            state=self._raster_pending_rotation
+            self._raster_pending_rotation=None
+            if state is not None:
+                self._rotate_raster_layers(state)
+
+    def _move_raster_scene(self,dx,dy):
+        if self._raster_mode!="scene":
+            if not self._begin_raster_scene():
+                return False
+        factor,left,top=self._raster_scene_transform
+        self._raster_scene_transform=(factor,left+dx,top+dy)
+        # Coalesce high-rate motion events into a maximum ~30 Hz raster refresh.
+        self._queue_raster_frame(Image.Resampling.NEAREST)
+        return True
+
+    def _render_raster_scene(self,factor,left,top,resample=Image.Resampling.BICUBIC):
+        if self._raster_mode!="scene" or self._raster_scene_image is None:
+            return False
+        # Re-sample only the viewport from the original (fit-view) snapshot.
+        # Thus repeated zooms/pans stay viewport-sized and don't allocate a
+        # gigantic bitmap at high magnification.
+        width=max(1,int(self.canvas.winfo_width()))
+        height=max(1,int(self.canvas.winfo_height()))
+        inv=1.0/factor
+        coeffs=(inv,0.0,-left*inv,0.0,inv,-top*inv)
+        preview=self._raster_scene_image.transform((width,height),Image.Transform.AFFINE,
+            coeffs,resample=resample,fillcolor=(0,0,0,0))
+        photo=ImageTk.PhotoImage(preview,master=self.canvas)
+        self.canvas.itemconfigure(self._raster_item_ids[0],image=photo)
+        self.canvas.coords(self._raster_item_ids[0],0,0)
+        self._raster_photo_refs[0]=photo
+        self._raster_rendered_transform=(factor,left,top)
+        return True
+
+    def _rescale_raster_scene(self,factor,x,y,correction_x=0.0,correction_y=0.0):
+        if self._raster_mode!="scene" or self._raster_scene_image is None:
+            return False
+        old_factor,left,top=self._raster_scene_transform
+        new_factor=old_factor*factor
+        new_left=x+(left-x)*factor+correction_x
+        new_top=y+(top-y)*factor+correction_y
+        self._raster_scene_transform=(new_factor,new_left,new_top)
+        self._queue_raster_frame(Image.Resampling.BICUBIC)
+        return True
+
+    def _rotate_raster_layers(self,state):
+        store=self.mirror_transforms if state.get("paired") else self.layer_transforms
+        for key in state["targets"]:
+            tag=f"instance::{key}::{int(bool(state['paired']))}"
+            layer=self._raster_layer_items.get(tag)
+            if not layer:
+                continue
+            current=store.get(key,state["starts"][key])
+            angle=current.angle_deg-layer["base_angle"]
+            cx,cy=layer["center"]
+            left,top=layer["origin"]
+            source=layer["source"]
+            cosine=math.cos(math.radians(angle))
+            sine=math.sin(math.radians(angle))
+            corners=[]
+            for px,py in ((left,top),(left+source.width,top),
+                          (left+source.width,top+source.height),(left,top+source.height)):
+                dx,dy=px-cx,py-cy
+                corners.append((cx+dx*cosine+dy*sine,cy-dx*sine+dy*cosine))
+            out_left=math.floor(min(x for x,y in corners))-2
+            out_top=math.floor(min(y for x,y in corners))-2
+            out_right=math.ceil(max(x for x,y in corners))+2
+            out_bottom=math.ceil(max(y for x,y in corners))+2
+            out_w=max(1,out_right-out_left); out_h=max(1,out_bottom-out_top)
+            coeffs=(cosine,-sine,
+                    cosine*(out_left-cx)-sine*(out_top-cy)+cx-left,
+                    sine,cosine,
+                    sine*(out_left-cx)+cosine*(out_top-cy)+cy-top)
+            rotated=source.transform((out_w,out_h),Image.Transform.AFFINE,coeffs,
+                resample=Image.Resampling.BICUBIC,fillcolor=(0,0,0,0))
+            photo=ImageTk.PhotoImage(rotated,master=self.canvas)
+            self.canvas.itemconfigure(layer["item"],image=photo)
+            self.canvas.coords(layer["item"],out_left,out_top)
+            layer["photo"]=photo
+
+    def _cancel_raster_restore(self):
+        pending=getattr(self,"_raster_restore_after",None)
+        if pending is not None:
+            try: self.root.after_cancel(pending)
+            except Exception: pass
+        self._raster_restore_after=None
+
+    def _cancel_raster_cache(self):
+        pending=getattr(self,"_raster_cache_after",None)
+        if pending is not None:
+            try: self.root.after_cancel(pending)
+            except Exception: pass
+        self._raster_cache_after=None
+        self._raster_cache_state=None
+
+    def _schedule_raster_scene_cache(self):
+        enabled=getattr(self,"raster_preview_var",None)
+        if Image is None or ImageTk is None or not getattr(self,"doc",None) or (enabled is not None and not enabled.get()):
+            return
+        self._cancel_raster_cache()
+        self._raster_cache_after=self.root.after(1,self._cache_raster_scene)
+
+    def _cache_raster_scene(self):
+        """Start a cooperative, chunked Canvas snapshot; never stall the UI for seconds."""
+        self._raster_cache_after=None
+        enabled=getattr(self,"raster_preview_var",None)
+        if getattr(self,"_raster_mode",None) or not getattr(self,"doc",None) or (enabled is not None and not enabled.get()):
+            return
+        try:
+            width=max(1,int(self.canvas.winfo_width()))
+            height=max(1,int(self.canvas.winfo_height()))
+            items=list(self.canvas.find_all())
+            scene=Image.new("RGBA",(width,height),(0,0,0,0))
+            self._raster_cache_state={
+                "items":items,"index":0,"size":(width,height),"scene":scene,
+                "scene_draw":ImageDraw.Draw(scene),"instances":{},"generation":id(items),
+            }
+            self._cache_raster_scene_step()
+        except Exception:
+            self._raster_cache_state=None
+            self._raster_scene_cache=None
+            self._raster_instance_cache={}
+
+    def _cache_raster_scene_step(self):
+        state=getattr(self,"_raster_cache_state",None)
+        if state is None or getattr(self,"_raster_mode",None):
+            self._raster_cache_after=None
+            return
+        items=state["items"]
+        started=time.perf_counter()
+        processed=0
+        while state["index"]<len(items) and processed<256 and time.perf_counter()-started<0.008:
+            item=items[state["index"]]
+            state["index"]+=1
+            processed+=1
+            try:
+                tags=set(self.canvas.gettags(item))
+                kind=self.canvas.type(item)
+                coords=self.canvas.coords(item) or []
+                options=self.canvas.itemconfigure(item)
+                options={key:value[-1] if isinstance(value,(tuple,list)) and value else value
+                         for key,value in options.items()}
+                bbox=self.canvas.bbox(item) if kind=="text" else False
+                self._draw_raster_item(state["scene_draw"],item,options,kind,coords,bbox)
+                for tag in tags:
+                    if not tag.startswith("instance::"):
+                        continue
+                    image=state["instances"].get(tag)
+                    if image is None:
+                        image=Image.new("RGBA",state["size"],(0,0,0,0))
+                        state["instances"][tag]=(image,ImageDraw.Draw(image))
+                    self._draw_raster_item(state["instances"][tag][1],item,options,kind,coords,bbox)
+            except Exception:
+                continue
+        if state["index"]<len(items):
+            self._raster_cache_after=self.root.after(1,self._cache_raster_scene_step)
+            return
+        if state is not self._raster_cache_state:
+            return
+        self._raster_scene_cache=state["scene"]
+        self._raster_scene_cache_size=state["size"]
+        self._raster_instance_cache={tag:image for tag,(image,_draw) in state["instances"].items()}
+        self._raster_instance_bounds={tag:image.getbbox() for tag,image in self._raster_instance_cache.items()}
+        self._raster_cache_state=None
+        self._raster_cache_after=None
+
+    def _clear_raster_state(self):
+        self._cancel_raster_restore()
+        self._cancel_raster_frame()
+        self._raster_mode=None
+        self._raster_vector_items=[]
+        self._raster_photo_refs=[]
+        self._raster_item_ids=[]
+        self._raster_scene_image=None
+        self._raster_layer_items={}
+
+    def _restore_vector_preview(self):
+        if getattr(self,"_raster_mode",None):
+            self._clear_raster_state()
+        if getattr(self,"doc",None):
+            self.redraw()
+
+    def _schedule_vector_restore(self,delay=180):
+        self._cancel_raster_restore()
+        if getattr(self,"doc",None) and getattr(self,"_raster_mode",None):
+            self._raster_restore_after=self.root.after(delay,self._restore_vector_preview)
+
+    def _shift_preview_hit_regions(self,dx,dy):
+        for polygon,_key,_paired in getattr(self,"_preview_hit_regions",()):
+            for index,(x,y) in enumerate(polygon):
+                polygon[index]=(x+dx,y+dy)
 
     def _pan_start(self,event):
+        self._hide_preview_tooltip()
+        self._begin_raster_scene()
         self._pan_state=(event.x,event.y,self.pan_x,self.pan_y)
         self.canvas.configure(cursor="fleur")
 
@@ -2452,13 +3355,43 @@ class PCBPrintApp:
         if not self._pan_state:
             return
         x0,y0,px0,py0=self._pan_state
+        old_pan_x,old_pan_y=self.pan_x,self.pan_y
         self.pan_x=px0+(event.x-x0)
         self.pan_y=py0+(event.y-y0)
-        self.redraw()
+        self._clamp_view_pan()
+        dx=self.pan_x-old_pan_x
+        dy=self.pan_y-old_pan_y
+        if not dx and not dy:
+            return
+
+        # A one-image raster proxy makes each pointer update independent of the
+        # thousands of vector primitives in the settled preview.
+        if getattr(self,"_raster_mode",None)!="scene":
+            self._begin_raster_scene()
+        if getattr(self,"_raster_mode",None)=="scene":
+            self._move_raster_scene(dx,dy)
+        else:
+            self.canvas.move("all",dx,dy)
+        view=getattr(self,"_view_geometry",None)
+        if view:
+            view["page_x"]+=dx
+            view["page_y"]+=dy
+        self._shift_preview_hit_regions(dx,dy)
+        if getattr(self,"_raster_mode",None)!="scene":
+            self._update_preview_scrollbars()
+        self._schedule_vector_restore()
 
     def _pan_end(self,event=None):
         self._pan_state=None
         self.canvas.configure(cursor="")
+        if not getattr(self,"_raster_mode",None):
+            enabled=getattr(self,"raster_preview_var",None)
+            if getattr(self,"doc",None) and enabled is not None and enabled.get():
+                # A vector fallback pan may have interrupted an unfinished cache.
+                # Settle once and rebuild it off the interaction path.
+                self.redraw()
+        else:
+            self._schedule_vector_restore(80)
 
     def export_pdf(self):
         if not self.doc:
