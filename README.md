@@ -4,6 +4,10 @@
 
 Current version: **1.4.61**. See [CHANGELOG.md](CHANGELOG.md) for the release history.
 
+
+<img width="912" height="753" alt="{56B39CA8-A288-450D-8D83-8B32C70972F6}" src="https://github.com/user-attachments/assets/17681444-1494-400e-a2f7-f76fa250a47f" />
+
+
 ## What it does
 
 - Opens Gerber RS-274X/X2 and Excellon files, Gerber ZIP archives, and folders. Layers are identified from file attributes or common filenames. DipTrace `.dipxml` files are not supported; export Gerber and Excellon from your PCB editor instead.
