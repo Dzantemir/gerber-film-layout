@@ -2,18 +2,14 @@
 
 **Gerber Film Layout** is a Windows and Linux desktop application for arranging Gerber and Excellon layers on virtual sheets and preparing PCB photomasks for 1:1 printing.
 
-Current version: **1.4.59**. See [CHANGELOG.md](CHANGELOG.md) for the release history.
-
-
-<img width="965" height="799" alt="{C2B5FD99-94D1-46F7-820E-5B57E22646DE}" src="https://github.com/user-attachments/assets/9cc9ddce-3e00-43a9-8851-45be48b48d0c" />
-
-
+Current version: **1.4.61**. See [CHANGELOG.md](CHANGELOG.md) for the release history.
 
 ## What it does
 
 - Opens Gerber RS-274X/X2 and Excellon files, Gerber ZIP archives, and folders. Layers are identified from file attributes or common filenames. DipTrace `.dipxml` files are not supported; export Gerber and Excellon from your PCB editor instead.
 - Arranges films on multiple virtual-sheet tabs. Use **+** to add a sheet, **×** to close one, and copy/cut/paste to move templates between sheets. Closing a populated sheet requires confirmation; closed virtual-sheet contents cannot be restored.
-- Moves and rotates each template and its mirrored copy independently. Left-drag moves a film; **Shift + horizontal drag** rotates it. Precise X/Y and angle controls, optional snapping, frames, registration marks, negatives, and repeated rows and columns are available.
+- Moves and rotates each template and its mirrored copy independently. For repeated copies of **one checked layer**, turn off **Print a mirrored pair for each layer**, set **Copies across/down** on Sheet, then enable **Edit grid copies independently** on Placement. Click a copy and drag it; **Shift + horizontal drag** rotates it, and the X/Y and angle controls edit the selected copy. The single-layer **Mirror every other column** option and layer mirroring still work. Disable independent mode to move the whole grid while keeping the individual adjustments. Saving the board settings retains those adjustments; Auto-arrange clears them. Reducing the row or column count hides out-of-range copies but retains their adjustments if the grid is enlarged again. Individual grid copies cannot be cut or deleted; change the copy count or turn off independent mode to remove the whole layer. When a copy is copied to another sheet, its orientation and rotation are retained.
+- Existing films and grid copies stay in place when frames or marks change; use **Auto-arrange checked layers** to reposition deliberately. Larger frames or marks can overlap at the old spacing, and manually moved copies can overlap without a warning: inspect the preview. Precise X/Y and angle controls, optional snapping, frames, registration marks, negatives, and repeated rows and columns are available.
 - Exports vector PDF and SVG, or prints enabled sheets. GUI SVG uses the selected paper size and template arrangement; PDF can contain multiple sheets. The preview grid and ruler are not printed.
 - Uses a raster cache for interactive preview when Pillow is available. Zooming, fitting the view, and clicking a different film normally reuse the cache; the blue selection outline and label are separate overlays. Quality choices range from 1× to 8×, with 3× as the default. Quality affects the preview, not vector export or printing.
 
@@ -27,7 +23,7 @@ Output that extends beyond the configured sheet margins is rejected rather than 
 
 For 1:1 film, print at **100% / Actual size**, not “fit to page,” and measure a known dimension on the printed result. Windows GDI printing and the physical printer/driver have not been verified here on real hardware; mock tests do not establish physical print accuracy.
 
-Raster caching falls back to a slower vector preview if Pillow is unavailable, the estimated per-sheet cache exceeds 768 MiB, or an allocation fails. The estimate is not a total memory limit; multiple sheets can use more memory. 8× needs approximately 16 times the bitmap memory of 2×.
+The raster cache includes offscreen artwork so a template remains complete when moved back into view. Raster caching falls back to a slower vector preview if Pillow is unavailable, the estimated per-sheet cache exceeds 768 MiB, or an allocation fails. The estimate is not a total memory limit; multiple sheets can use more memory. 8× needs approximately 16 times the bitmap memory of 2×.
 
 ## Install and run
 
@@ -92,7 +88,7 @@ On Linux, run:
 bash test_linux.sh
 ```
 
-With `xvfb-run` and `xauth` installed, the script also runs real Tk GUI tests for tabs, copying, raster zoom/drag, grid, warnings, and PDF/SVG layout. Without them it reports that GUI tests were skipped. On Windows, run `test_windows.bat` for non-GUI tests. CI runs Linux and Windows tests on multiple Python versions; print pipelines are mocked, not physical-printer tests.
+With `xvfb-run` and `xauth` installed, the script also runs real Tk GUI tests for tabs, copying, raster zoom/drag, offscreen recovery, stable layout, grid, warnings, and PDF/SVG layout. Without them it reports that GUI tests were skipped. On Windows, run `test_windows.bat` for non-GUI tests. CI runs Linux and Windows tests on multiple Python versions; print pipelines are mocked, not physical-printer tests.
 
 `tests/fixtures/sample_gerber_set.zip` is a small synthetic test design, not a private PCB project.
 
@@ -104,7 +100,7 @@ Create a clean source archive with:
 python3 package_release.py
 ```
 
-The archive is written to `dist/gerber-film-layout-v1.4.59.zip` using the version in `VERSION.txt`. It contains the source, tests, documentation, GitHub workflow and bundled drag-and-drop dependencies. Extract it and copy the **contents** of the `gerber-film-layout` folder into the repository root. When updating an existing repository, remove obsolete files there separately; copying new files does not delete old ones.
+The archive is written to `dist/gerber-film-layout-v1.4.61.zip` using the version in `VERSION.txt`. It contains the source, tests, documentation, GitHub workflow and bundled drag-and-drop dependencies. Extract it and copy the **contents** of the `gerber-film-layout` folder into the repository root. When updating an existing repository, remove obsolete files there separately; copying new files does not delete old ones.
 
 ## Project files
 

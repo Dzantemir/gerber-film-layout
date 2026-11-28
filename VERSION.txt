@@ -1,7 +1,10 @@
 Gerber Film Layout (PCB Print)
-Version: 1.4.59
+Version: 1.4.61
 
 Highlights:
+- Independently position and rotate copies in a one-layer grid using the Placement checkbox; positions are preserved in board settings and output.
+- Keep placed films and repeated copies in place when frame, marks and related settings change; auto-arrange remains available to intentionally reposition them.
+- Preserve complete raster templates when moving beyond the visible area and rebuilding after changing settings; use vector fallback if the expanded cache exceeds the memory budget.
 - Avoid rebuilding PCB vectors when zooming across scrollbar thresholds, fitting the view, or selecting another film by clicking it. The blue selection indicator is a lightweight separate overlay.
 - Fixed Bottom-layer mirroring on copy, G54Dnn aperture selection, circular profile bounds and thin PDF strokes.
 - Fixed Windows GDI negative field and annotations for copied templates; actual Windows printer/driver still needs testing.

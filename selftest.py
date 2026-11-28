@@ -58,8 +58,8 @@ if gerber_zip.exists():
             _drop_app._on_drop_files(type("E",(),{"data":_drop_data})())
             assert _dropped[-1]==[str(_drop_dir/"top.gbr"),str(_drop_dir/"bottom.gbr")]
 
-    # Mirrored tiles must keep a full requested gap outside very thick frames,
-    # and changing frame parameters must trigger a fresh automatic layout.
+    # New mirrored tiles use a full gap outside thick frames. Changing frame
+    # parameters must preserve already placed tiles instead of re-packing them.
     from types import SimpleNamespace as _NS
     _layout_app=object.__new__(diptrace_print.PCBPrintApp)
     _layout_app.doc=gdoc
@@ -89,10 +89,11 @@ if gerber_zip.exists():
     _expected_pitch=max(gdoc.width,gdoc.height)+2*max(_frame_edge,_cross_edge)+5.0
     assert abs(_wide_pitch-_expected_pitch)<1e-6, _wide_pitch
     _wide_signature=_layout_app._tile_geometry_signature
+    _original_positions=dict(_layout_app.tile_offsets)
     _photo[0]=0.25
     _layout_app._prepare_tile_layout({"gerber:copper_top"},"A4",False,5.0,5.0)
     assert _layout_app._tile_geometry_signature!=_wide_signature
-    assert math.dist(*_layout_app.tile_offsets.values())<_wide_pitch
+    assert _layout_app.tile_offsets==_original_positions
     # The subsequent layer is assigned an adjacent open cell, not a remote append slot.
     _old={k:v for k,v in _layout_app.tile_offsets.items()}
     _layout_app._prepare_tile_layout({"gerber:copper_top","gerber:copper_bottom"},"A4",False,5.0,5.0)

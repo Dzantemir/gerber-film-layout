@@ -2,6 +2,20 @@
 
 User-visible changes are recorded here. See `VERSION.txt` for the current application version.
 
+## 1.4.61
+
+- Add **Edit grid copies independently** on Placement. With one checked layer, at least two grid copies and mirrored-pair printing disabled, select each copy on the preview and move or rotate it independently. Numeric controls, layer mirroring, alternate-column mirroring, frame/marks and negative film apply to the selected copy. Disabling the mode moves the whole grid without discarding individual adjustments; auto-arrange clears them.
+- Persist per-copy transforms with the board settings and across sheet switches; retain hidden cells' adjustments when the grid shrinks. Copying a grid cell preserves its effective orientation and rotation; cut/delete of an individual repeated cell is intentionally blocked.
+- Apply per-copy changes consistently to PDF, SVG, individual-layer PDF export and direct Windows GDI printing; validate each copy against sheet margins. Overlapping independently placed copies are not automatically detected.
+- Added Tk tests for separate dragging, rotation, numeric controls, persistence, switching sheets, resizing, alternate mirroring, copy/paste, fallback and export; added PDF/SVG coordinate and mocked GDI comparisons. Actual Windows and printer hardware remain untested.
+
+## 1.4.60
+
+- Preserve already placed template positions when frame, registration mark, and other spacing parameters change, instead of automatically reallocating all tile slots. New slots use the current spacing; use Auto-arrange checked layers when intentional re-layout is desired.
+- Keep the positions of repeated-grid copies when frame or marks change, including after saving/reloading settings and switching sheets. Enlarged frames/marks can overlap at the old spacing; a status warning advises increasing the gap or using auto-arrange.
+- Extend the raster cache to include offscreen artwork and the whole page; expand it when a dragged film leaves its previous bounds. Changing a checkbox and returning a film from outside the viewport no longer leaves it cropped. If an expanded cache exceeds the safety budget or allocation fails, fall back to the full vector preview instead of retaining a clipped raster.
+- Added real-Tk tests for stable preview/PDF positions, repeated-grid persistence, all viewport edges, quality refresh while zoomed in, and the memory fallback.
+
 ## 1.4.59
 
 - Prepared a cleaner GitHub source package: refreshed the README and installation instructions, removed obsolete publishing boilerplate, and excluded local caches and artifacts from source archives.

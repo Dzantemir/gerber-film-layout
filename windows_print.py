@@ -51,7 +51,7 @@ def print_sheet_gdi(doc, selected, *, cols, rows, gap, margin, paper, landscape,
                     frame_enabled, frame_width, frame_offset,
                     crosses_enabled, cross_size, cross_offset, cross_width,
                     mirror_pair_enabled, printer_name=None, devmode=None,
-                    layout_bounds_override=None, layout_origin_shift=(0.0,0.0)):
+                    layout_bounds_override=None, layout_origin_shift=(0.0,0.0), grid_transforms=None):
     """Render the vector artwork directly to the Windows printer DC (no PDF viewer)."""
     try:
         import win32con
@@ -66,11 +66,11 @@ def print_sheet_gdi(doc, selected, *, cols, rows, gap, margin, paper, landscape,
     try:
         from diptrace_print import (PAPER_MM, compute_layout_bounds, grid_geometry,
                                     transform_xy, primitive_is_white, is_bottom_layer,
-                                    _cross_points, layer_board_bounds, validate_output_placement)
+                                    _cross_points, layer_board_bounds, validate_output_placement, grid_cell_transforms)
     except ImportError:
         from .diptrace_print import (PAPER_MM, compute_layout_bounds, grid_geometry,
                                      transform_xy, primitive_is_white, is_bottom_layer,
-                                     _cross_points, layer_board_bounds, validate_output_placement)
+                                     _cross_points, layer_board_bounds, validate_output_placement, grid_cell_transforms)
     import win32api
 
     printer_name = printer_name or win32print.GetDefaultPrinter()
@@ -125,7 +125,7 @@ def print_sheet_gdi(doc, selected, *, cols, rows, gap, margin, paper, landscape,
             doc, cols, rows, gap, margin, paper, landscape, fit, layout_bounds)
         validate_output_placement(doc,selected,transforms,mirror_bottom,negative_mask,
             frame_enabled,frame_width,crosses_enabled,cross_size,cross_offset,frame_offset,
-            mirror_pair_enabled,cols,rows,gap,margin,page_w,page_h,scale,x0,y0,bw,bh,layout_origin_shift,mirror_alt,cross_width)
+            mirror_pair_enabled,cols,rows,gap,margin,page_w,page_h,scale,x0,y0,bw,bh,layout_origin_shift,mirror_alt,cross_width,grid_transforms)
         x0+=layout_origin_shift[0]; y0+=layout_origin_shift[1]
         pxmm_x = dpi_x / 25.4 * scale
         pxmm_y = dpi_y / 25.4 * scale
@@ -140,7 +140,7 @@ def print_sheet_gdi(doc, selected, *, cols, rows, gap, margin, paper, landscape,
             return x_px, y_px
 
         def map_xy(x, y, key, ox, oy, mirror_copy, paired=False):
-            tx, ty = transform_xy(x, y, doc, key, transforms,
+            tx, ty = transform_xy(x, y, doc, key, cell_transforms,
                                   mirror_bottom, mirror_copy, paired)
             return to_device(ox + tx*scale, oy + ty*scale)
 
@@ -204,6 +204,7 @@ def print_sheet_gdi(doc, selected, *, cols, rows, gap, margin, paper, landscape,
                 ox = x0 + col*(bw+gap)*scale
                 oy = y0 + row*(bh+gap)*scale
                 mirror_copy = bool(mirror_alt and col % 2 == 1)
+                cell_transforms=grid_cell_transforms(transforms,grid_transforms,selected,row,col)
                 for key, paired in instances:
                     minx, miny, maxx, maxy = layer_board_bounds(doc,key)
                     if negative_mask:
@@ -218,7 +219,7 @@ def print_sheet_gdi(doc, selected, *, cols, rows, gap, margin, paper, landscape,
                         if p.kind == "circle":
                             cx, cy = p.pts[0]
                             radius = abs(p.pts[1][0])
-                            center_mm = transform_xy(cx,cy,doc,key,transforms,
+                            center_mm = transform_xy(cx,cy,doc,key,cell_transforms,
                                                      mirror_bottom,mirror_copy,paired)
                             center_mm = (ox+center_mm[0]*scale, oy+center_mm[1]*scale)
                             draw_circle(*center_mm,radius,color,p.fill,p.width)

@@ -24,11 +24,17 @@ jobs:
       - name: Install preview dependency
         run: python -m pip install "Pillow>=9.2"
       - name: Compile Python modules
-        run: python -m py_compile diptrace_print.py gerber_x2.py windows_print.py selftest.py gui_smoke_test.py test_audit_regressions.py gui_audit_test.py gui_raster_interaction_test.py
+        run: python -m py_compile diptrace_print.py gerber_x2.py windows_print.py selftest.py gui_smoke_test.py test_audit_regressions.py gui_audit_test.py gui_raster_interaction_test.py gui_layout_overflow_test.py gui_grid_copies_test.py
       - name: Run regression tests
         run: python selftest.py
       - name: Run audit regression tests
         run: python test_audit_regressions.py
+      - name: Test independent grid copies under Xvfb
+        if: runner.os == 'Linux'
+        run: xvfb-run -a python gui_grid_copies_test.py
+      - name: Test stable layout and offscreen raster under Xvfb
+        if: runner.os == 'Linux'
+        run: xvfb-run -a python gui_layout_overflow_test.py
       - name: Test raster interaction under Xvfb
         if: runner.os == 'Linux'
         run: xvfb-run -a python gui_raster_interaction_test.py

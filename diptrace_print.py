@@ -488,11 +488,43 @@ def compute_layout_bounds(doc: BoardDoc, selected: set[str],
     return min(xs),min(ys),max(xs),max(ys)
 
 
+def grid_cell_transforms(transforms,grid_transforms,selected,row,col):
+    """Combine common layer transforms with per-grid-copy adjustments."""
+    if not grid_transforms:
+        return transforms
+    result=dict(transforms or {})
+    for key in selected:
+        extra=grid_transforms.get((key,row,col))
+        if extra is None:
+            continue
+        base=result.get((key,False),result.get(key,LayerTransform()))
+        result[(key,False)]=LayerTransform(base.dx+extra.dx,base.dy+extra.dy,
+                                          base.angle_deg+extra.angle_deg,base.mirror_x)
+    return result
+
+
+def raster_instance_tag(key,paired,cell=None):
+    base=f"instance::{key}::{int(bool(paired))}"
+    return base if cell is None else f"{base}::cell::{cell[0]}::{cell[1]}"
+
+
+def decode_raster_instance_tag(tag):
+    text=tag[len("instance::"):]
+    cell=None
+    if "::cell::" in text:
+        text,row,col=text.rsplit("::",2)
+        text=text[:-len("::cell")]
+        cell=(int(row),int(col))
+    key,paired=text.rsplit("::",1)
+    return key,bool(int(paired)),cell
+
+
 def validate_output_placement(doc,selected,transforms,mirror_bottom,negative_mask,
                               frame_enabled,frame_width,crosses_enabled,cross_size,
                               cross_offset,frame_offset,mirror_pair,cols,rows,gap,
                               margin,pw,ph,scale,x0,y0,bw,bh,layout_origin_shift=(0.0,0.0),
-                              mirror_alt=False,cross_width=0.1):
+                              mirror_alt=False,cross_width=0.1,grid_transforms=None,
+                              _single_alt=False):
     """Reject output outside sheet margins without recentering manual moves.
 
     grid_geometry centers the *base* layout; actual transforms can then move a
@@ -500,8 +532,18 @@ def validate_output_placement(doc,selected,transforms,mirror_bottom,negative_mas
     """
     if not selected:
         return
+    if grid_transforms:
+        for row in range(rows):
+            for col in range(cols):
+                local=grid_cell_transforms(transforms,grid_transforms,selected,row,col)
+                validate_output_placement(doc,selected,local,mirror_bottom,negative_mask,
+                    frame_enabled,frame_width,crosses_enabled,cross_size,cross_offset,frame_offset,
+                    mirror_pair,1,1,gap,margin,pw,ph,scale,
+                    x0+col*(bw+gap)*scale,y0+row*(bh+gap)*scale,bw,bh,
+                    layout_origin_shift,False,cross_width,None,bool(mirror_alt and col%2))
+        return
     bounds=list(compute_layout_bounds(doc,selected,transforms,mirror_bottom,negative_mask,
-        frame_enabled,frame_width,crosses_enabled,cross_size,cross_offset,frame_offset,mirror_pair))
+        frame_enabled,frame_width,crosses_enabled,cross_size,cross_offset,frame_offset,mirror_pair,_single_alt))
     if mirror_alt and cols>1:
         alternate_bounds=compute_layout_bounds(doc,selected,transforms,mirror_bottom,negative_mask,
             frame_enabled,frame_width,crosses_enabled,cross_size,cross_offset,frame_offset,mirror_pair,True)
@@ -513,7 +555,7 @@ def validate_output_placement(doc,selected,transforms,mirror_bottom,negative_mas
         bounds=[bounds[0]-pad,bounds[1]-pad,bounds[2]+pad,bounds[3]+pad]
     # Artwork can extend beyond the nominal board profile. Include each
     # primitive's conservative bounds, not only the board rectangle.
-    alt_values=(False,True) if mirror_alt and cols>1 else (False,)
+    alt_values=(False,True) if mirror_alt and cols>1 else (_single_alt,)
     for primitive in doc.primitives:
         if primitive.key not in selected or primitive.bounds is None:
             continue
@@ -573,7 +615,7 @@ def write_pdf(doc: BoardDoc, path: str, selected: set[str], cols=1, rows=1, gap=
               frame_enabled=False, frame_width=0.4, frame_offset=1.0,
               crosses_enabled=False, cross_size=2.5, cross_offset=2.0, cross_width=0.10,
               layout_bounds_override=None, mirror_pair_enabled=False,
-              layout_origin_shift=(0.0,0.0)):
+              layout_origin_shift=(0.0,0.0), grid_transforms=None):
     """Write 1:1 vector PDF. negative_mask means opaque black field + clear copper artwork.
 
     The old `invert` argument remains for compatibility, but new UI uses the
@@ -589,7 +631,7 @@ def write_pdf(doc: BoardDoc, path: str, selected: set[str], cols=1, rows=1, gap=
     pwmm,phmm,scale,x0mm,y0mm,bw,bh=grid_geometry(doc,cols,rows,gap,margin,paper,landscape,fit,layout_bounds)
     validate_output_placement(doc,selected,transforms,mirror_bottom,negative_mask,
         frame_enabled,frame_width,crosses_enabled,cross_size,cross_offset,frame_offset,
-        mirror_pair_enabled,cols,rows,gap,margin,pwmm,phmm,scale,x0mm,y0mm,bw,bh,layout_origin_shift,mirror_alt,cross_width)
+        mirror_pair_enabled,cols,rows,gap,margin,pwmm,phmm,scale,x0mm,y0mm,bw,bh,layout_origin_shift,mirror_alt,cross_width,grid_transforms)
     x0mm+=layout_origin_shift[0]; y0mm+=layout_origin_shift[1]
     pw,ph=pwmm*MM_TO_PT,phmm*MM_TO_PT
     sx=scale*MM_TO_PT
@@ -605,12 +647,13 @@ def write_pdf(doc: BoardDoc, path: str, selected: set[str], cols=1, rows=1, gap=
             ox=(x0mm+col*(bw+gap)*scale)*MM_TO_PT
             oy=(y0mm+row*(bh+gap)*scale)*MM_TO_PT
             mirror_copy = bool(mirror_alt and (col % 2 == 1))
+            cell_transforms=grid_cell_transforms(transforms,grid_transforms,selected,row,col)
 
             # A negative-working dry film hardens where UV passes: copper is
             # transparent, all non-copper board area is opaque black.
             pkey=primary_group_key(doc,selected)
             def map_xy(x, y, key, paired=False):
-                tx,ty=transform_xy(x,y,doc,key,transforms,mirror_bottom,mirror_copy,paired)
+                tx,ty=transform_xy(x,y,doc,key,cell_transforms,mirror_bottom,mirror_copy,paired)
                 return ox+tx*sx, oy+ty*sx
 
             if negative_mask:
@@ -755,7 +798,7 @@ def write_svg(doc: BoardDoc, path: str, selected: set[str], scale: float=1.0,
               crosses_enabled=False, cross_size=2.5, cross_offset=2.0, cross_width=0.10,
               layout_bounds_override=None, mirror_pair_enabled=False,
               paper=None, landscape=False, cols=1, rows=1, gap=5.0, margin=5.0,
-              fit=False, mirror_alt=False, layout_origin_shift=(0.0,0.0)):
+              fit=False, mirror_alt=False, layout_origin_shift=(0.0,0.0),grid_transforms=None):
     """Export a vector film or, when paper is provided, the actual sheet.
 
     The paper=None mode remains available for callers that need a tight film
@@ -777,7 +820,7 @@ def write_svg(doc: BoardDoc, path: str, selected: set[str], scale: float=1.0,
             doc,cols,rows,gap,margin,paper,landscape,fit,layout)
         validate_output_placement(doc,selected,transforms,mirror_bottom,negative_mask,
             frame_enabled,frame_width,crosses_enabled,cross_size,cross_offset,frame_offset,
-            mirror_pair_enabled,cols,rows,gap,margin,width,height,draw_scale,x0,y0,bw,bh,layout_origin_shift,mirror_alt,cross_width)
+            mirror_pair_enabled,cols,rows,gap,margin,width,height,draw_scale,x0,y0,bw,bh,layout_origin_shift,mirror_alt,cross_width,grid_transforms)
         x0+=layout_origin_shift[0]; y0+=layout_origin_shift[1]
     parts=[f'<svg xmlns="http://www.w3.org/2000/svg" width="{width:.4f}mm" height="{height:.4f}mm" viewBox="0 0 {width:.4f} {height:.4f}">']
     instances=[(key,paired) for key in sorted(selected)
@@ -791,8 +834,9 @@ def write_svg(doc: BoardDoc, path: str, selected: set[str], scale: float=1.0,
             ox=x0+col*(bw+gap)*draw_scale
             oy=y0+row*(bh+gap)*draw_scale
             mirror_copy=bool(mirror_alt and col%2==1)
+            cell_transforms=grid_cell_transforms(transforms,grid_transforms,selected,row,col)
             def xy(x,y,key,paired=False):
-                tx,ty=transform_xy(x,y,doc,key,transforms,mirror_bottom,mirror_copy,paired)
+                tx,ty=transform_xy(x,y,doc,key,cell_transforms,mirror_bottom,mirror_copy,paired)
                 return ox+tx*draw_scale,height-(oy+ty*draw_scale)
             if negative_mask:
                 for bgkey,paired in instances:
@@ -1041,7 +1085,7 @@ class PCBPrintApp:
         self.cols_widget=self._field(setup,"Copies across",self.cols_var)
         self.rows_widget=self._field(setup,"Copies down",self.rows_var)
         self._field(setup,"Tile gap (mm)",self.gap_var)
-        ttk.Label(setup,text="Auto-spacing measures from the outer frame edge and prevents registration marks from overlapping; extra space is added if marks extend farther.",wraplength=345,justify="left",foreground="#555").pack(fill="x",pady=(2,4))
+        ttk.Label(setup,text="New slots account for frame and registration marks. Existing films stay in place when settings change; check for overlaps or use Auto-arrange.",wraplength=345,justify="left",foreground="#555").pack(fill="x",pady=(2,4))
         self._field(setup,"Page margins (mm)",self.margin_var)
         self.mirror_alt_check=ttk.Checkbutton(setup,text="Mirror every other column",variable=self.mirror_alt_var,command=self.redraw)
         self.mirror_alt_check.pack(anchor="w",pady=(4,0))
@@ -1094,6 +1138,11 @@ class PCBPrintApp:
         ttk.Checkbutton(trans,text="Edit mirrored copy independently",
                         variable=self.active_mirror_copy_var,
                         command=self._active_layer_changed).pack(anchor="w",pady=(2,4))
+        self.independent_copies_var=tk.BooleanVar(value=False)
+        ttk.Checkbutton(trans,text="Edit grid copies independently",
+                        variable=self.independent_copies_var,
+                        command=self._grid_copy_mode_changed).pack(anchor="w",pady=(2,4))
+        ttk.Label(trans,text="For one checked layer with multiple grid copies and mirrored-pair printing off: enable this, then click a copy to move or rotate it. Disable it to move the grid together.",wraplength=345,justify="left",foreground="#555").pack(fill="x",pady=(0,3))
         trow=ttk.Frame(trans); trow.pack(fill="x")
         self.move_x_var=tk.StringVar(value="0")
         self.move_y_var=tk.StringVar(value="0")
@@ -1339,6 +1388,8 @@ class PCBPrintApp:
                       "pan_y":getattr(self,"pan_y",0.0),"measurements":list(getattr(self,"_measurements",[]))}
         page["view_geometry"]=dict(self._view_geometry) if getattr(self,"_view_geometry",None) else None
         page["hit_regions"]=[(list(poly),key,paired) for poly,key,paired in getattr(self,"_preview_hit_regions",[])]
+        page["hit_cells"]=list(getattr(self,"_preview_hit_cells",[]))
+        page["independent_copies"]=bool(self.independent_copies_var.get())
         page["scrollbar_state"]=getattr(self,"_preview_scrollbar_state",(False,False))
         page["raster_refs"]=list(getattr(self,"_raster_photo_refs",[]))
         page["measurement_photo"]=getattr(self,"_raster_measurement_photo",None)
@@ -1369,6 +1420,7 @@ class PCBPrintApp:
             self._measurements=list(view.get("measurements",[])); self._measure_state=None
             self._drag_state=None; self._pan_state=None
             self.doc=page.get("doc")
+            self.independent_copies_var.set(bool(page.get("independent_copies",False)))
             self.settings_key=page.get("settings_key")
             self._active_source_paths=list(page.get("source_paths",[]))
             self._base_source_paths=list(page.get("base_source_paths",[]))
@@ -1403,6 +1455,7 @@ class PCBPrintApp:
             else:
                 self._view_geometry=page.get("view_geometry")
                 self._preview_hit_regions=[(list(poly),key,paired) for poly,key,paired in page.get("hit_regions",[])]
+                self._preview_hit_cells=list(page.get("hit_cells",[]))
                 if hasattr(self,"zoom_label"):
                     self.zoom_label.set(f"{self.zoom*100:.0f}%")
                 # If a quality refresh was interrupted during tab switching,
@@ -2160,6 +2213,10 @@ class PCBPrintApp:
             "custom_templates":self._serialized_custom_templates(),
             "removed_source_layers":sorted(getattr(self,"_removed_source_layers",set())),
             "mirror_pair":bool(self.mirror_pair_var.get()),
+            "independent_grid_copies":bool(getattr(self,"independent_copies_var",None) and self.independent_copies_var.get()),
+            "grid_copy_transforms":[{"key":key,"row":row,"col":col,"dx":tr.dx,"dy":tr.dy,"angle":tr.angle_deg}
+                for (key,row,col),tr in getattr(self.doc,"_grid_copy_transforms",{}).items()],
+            "active_grid_copy":list(getattr(self.doc,"_active_grid_copy",(0,0))),
             "negative":bool(self.negative_var.get()), "frame":bool(self.frame_var.get()),
             "frame_width":self.frame_width_var.get(), "frame_offset":self.frame_offset_var.get(),
             "crosses":bool(self.crosses_var.get()), "cross_size":self.cross_size_var.get(),
@@ -2186,6 +2243,8 @@ class PCBPrintApp:
             "tile_layout_version":getattr(self,"_tile_layout_version",2),
             "tile_slot_origin":list(getattr(self,"_tile_slot_origin",(0.0,0.0))),
             "layout_display_shift":list(getattr(self,"_layout_display_shift",(0.0,0.0))),
+            "repeat_layout_bounds":[{"key":key,"cols":cols,"rows":rows,"bounds":list(bounds)}
+                for (key,cols,rows),bounds in getattr(self.doc,"_repeat_layout_bounds",{}).items()],
         }
 
     def save_board_settings(self, silent=False):
@@ -2266,6 +2325,24 @@ class PCBPrintApp:
                         float(value.get("dy",0)),float(value.get("angle",0)))
             self.mirror_transforms=mirror_transforms
             self.active_mirror_copy_var.set(bool(data.get("active_mirror_copy",False)))
+            if hasattr(self,"independent_copies_var"):
+                self.independent_copies_var.set(bool(data.get("independent_grid_copies",False)))
+            copies={}
+            for item in data.get("grid_copy_transforms",[]):
+                try:
+                    key=item["key"]; row=int(item["row"]); col=int(item["col"])
+                    dx=float(item["dx"]);dy=float(item["dy"]);angle=float(item["angle"])
+                    if key in self.doc.layer_labels and 0<=row<30 and 0<=col<30 and all(math.isfinite(v) for v in (dx,dy,angle)):
+                        copies[(key,row,col)]=LayerTransform(dx,dy,angle)
+                except (KeyError,ValueError,TypeError):
+                    continue
+            self.doc._grid_copy_transforms=copies
+            active=data.get("active_grid_copy",[0,0])
+            try:
+                row,col=int(active[0]),int(active[1])
+                self.doc._active_grid_copy=(row,col) if 0<=row<30 and 0<=col<30 else (0,0)
+            except (TypeError,ValueError,IndexError):
+                self.doc._active_grid_copy=(0,0)
             self._tile_signature=None; self._tile_geometry_signature=None
             def _decode_tile_map(raw, cast_value):
                 result={}
@@ -2289,6 +2366,16 @@ class PCBPrintApp:
             self._restore_tile_slots=bool(self.tile_offsets and self._tile_slots)
             self._layout_bounds=None
             self._layout_anchor_center=None
+            repeat={}
+            for item in data.get("repeat_layout_bounds",[]):
+                try:
+                    key=item["key"]; cols=int(item["cols"]); rows=int(item["rows"])
+                    bounds=tuple(float(v) for v in item["bounds"])
+                    if key in self.doc.layer_labels and 1<=cols<=30 and 1<=rows<=30 and len(bounds)==4 and bounds[2]>bounds[0] and bounds[3]>bounds[1] and all(math.isfinite(v) for v in bounds):
+                        repeat[(key,cols,rows)]=bounds
+                except (ValueError,KeyError,TypeError):
+                    continue
+            self.doc._repeat_layout_bounds=repeat
             saved_shift=data.get("layout_display_shift",[0.0,0.0])
             self._layout_display_shift=[float(saved_shift[0]),float(saved_shift[1])] if len(saved_shift)>=2 else [0.0,0.0]
             self._active_layer_changed(redraw=redraw)
@@ -2304,15 +2391,19 @@ class PCBPrintApp:
         if not self.doc or not key:
             self.status_var.set("Select a template in Placement before copying.")
             return False
+        cell=self._active_grid_cell()
+        bottom=bool(self.mirror_bottom_var.get() and is_bottom_layer(key))
+        manual=bool(key in self.mirrored_layers)
+        alternate=bool(cell is not None and self.mirror_alt_var.get() and cell[1]%2)
+        effective_mirror=(not bottom) if manual else (bottom ^ alternate)
         self._template_clipboard={
             "label":self.doc.layer_labels.get(key,key),
             "primitives":[replace(p,pts=list(p.pts)) for p in self.doc.primitives if p.key==key],
             "bounds":layer_board_bounds(self.doc,key),
-            "transform":self.layer_transforms.get(key,LayerTransform()),
+            "transform":self._manual_transform(key,False,cell),
             # Preserve the effective orientation, including automatic Bottom
             # reflection: the copied template key itself has no Bottom role.
-            "mirrored":bool(key in self.mirrored_layers) ^ bool(
-                self.mirror_bottom_var.get() and is_bottom_layer(key)),
+            "mirrored":effective_mirror,
             "print":self.print_vars[key].get() if key in self.print_vars else True,
             # Warnings are project-wide, so keep them conservatively on any copy.
             "warnings":list(self.doc.warnings),
@@ -2321,11 +2412,17 @@ class PCBPrintApp:
         return True
 
     def cut_active_template(self):
+        if self._active_grid_cell() is not None:
+            self.status_var.set("Individual grid copies cannot be cut or deleted; change the copy count or disable independent mode to remove the whole layer.")
+            return False
         key=self._active_key()
         if not self.copy_active_template(): return False
         return self._remove_template(key)
 
     def delete_active_template(self):
+        if self._active_grid_cell() is not None:
+            self.status_var.set("Individual grid copies cannot be cut or deleted; change the copy count or disable independent mode to remove the whole layer.")
+            return False
         key=self._active_key()
         if not self.doc or not key: return False
         label=self.doc.layer_labels.get(key,key)
@@ -2530,12 +2627,49 @@ class PCBPrintApp:
     def _active_key(self):
         return self._layer_display_to_key.get(self.active_layer_var.get())
 
+    def _independent_grid_active(self):
+        flag=getattr(self,"independent_copies_var",None)
+        if not flag or not flag.get() or not getattr(self,"doc",None): return False
+        try:
+            cols,rows,*_=self._settings()
+            return len(self._output_selected())==1 and not self.mirror_pair_var.get() and (cols>1 or rows>1)
+        except (TypeError,ValueError,AttributeError):
+            return False
+
+    def _active_grid_cell(self):
+        if not self._independent_grid_active(): return None
+        cols,rows,*_=self._settings()
+        row,col=getattr(self.doc,"_active_grid_copy",(0,0))
+        if row<0 or col<0 or row>=rows or col>=cols:
+            row,col=0,0
+            self.doc._active_grid_copy=(row,col)
+        return row,col
+
+    def _grid_copy_mode_changed(self):
+        if self.doc and not hasattr(self.doc,"_active_grid_copy"):
+            self.doc._active_grid_copy=(0,0)
+        if self._independent_grid_active(): self.active_mirror_copy_var.set(False)
+        self._sync_active_transform_fields()
+        self.redraw()
+        self.save_board_settings(silent=True)
+
+    def _grid_copy_store(self):
+        store=getattr(self.doc,"_grid_copy_transforms",None)
+        if store is None:
+            store={}; self.doc._grid_copy_transforms=store
+        return store
+
+    def _set_grid_manual_transform(self,key,cell,combined):
+        base=self.layer_transforms.get(key,LayerTransform())
+        self._grid_copy_store()[(key,*cell)]=LayerTransform(
+            combined.dx-base.dx,combined.dy-base.dy,combined.angle_deg-base.angle_deg)
+
     def _sync_active_transform_fields(self):
         key=self._active_key()
         if not key:
             return
-        tr=(self.mirror_transforms.get(key,self.layer_transforms.get(key,LayerTransform()))
-            if self.active_mirror_copy_var.get() else self.layer_transforms.get(key,LayerTransform()))
+        cell=self._active_grid_cell()
+        tr=self._manual_transform(key,bool(self.active_mirror_copy_var.get()) if cell is None else False,cell)
         self.move_x_var.set(f"{tr.dx:.3f}")
         self.move_y_var.set(f"{tr.dy:.3f}")
         self.angle_var.set(f"{tr.angle_deg:.3f}")
@@ -2560,31 +2694,33 @@ class PCBPrintApp:
                 if partner: keys.add(partner)
         return keys
 
-    def _transform_preview_hit_regions(self,keys,paired,center=None,angle=0.0,dx=0.0,dy=0.0):
+    def _transform_preview_hit_regions(self,keys,paired,center=None,angle=0.0,dx=0.0,dy=0.0,cell=None):
         keys=set(keys)
         cosine=math.cos(math.radians(angle)); sine=math.sin(math.radians(angle))
         cx,cy=center or (0.0,0.0)
-        for polygon,key,is_pair in getattr(self,"_preview_hit_regions",()):
-            if key not in keys or bool(is_pair)!=bool(paired):
+        cells=getattr(self,"_preview_hit_cells",[])
+        for idx,(polygon,key,is_pair) in enumerate(getattr(self,"_preview_hit_regions",())):
+            if key not in keys or bool(is_pair)!=bool(paired) or (cell is not None and (idx>=len(cells) or cells[idx]!=cell)):
                 continue
             for index,(x,y) in enumerate(polygon):
                 rx,ry=x-cx,y-cy
                 polygon[index]=(cx+rx*cosine+ry*sine+dx,
                                 cy-rx*sine+ry*cosine+dy)
 
-    def _apply_transform_to_raster(self,targets,paired,old_transforms):
+    def _apply_transform_to_raster(self,targets,paired,old_transforms,cell=None):
         targets=list(targets)
-        if not targets or not self._begin_raster_layers(targets,paired):
+        begin=(self._begin_raster_layers(targets,paired,cell) if cell is not None else self._begin_raster_layers(targets,paired)) if targets else False
+        if not begin:
             return False
-        state={"targets":targets,"paired":bool(paired),"starts":old_transforms}
+        state={"targets":targets,"paired":bool(paired),"starts":old_transforms,"cell":cell}
         changes=[]
         for key in targets:
-            tag=f"instance::{key}::{int(bool(paired))}"
+            tag=raster_instance_tag(key,paired,cell)
             layer=self._raster_layer_items.get(tag)
             if layer is None:
                 continue
             old=old_transforms.get(key,LayerTransform())
-            current=self._manual_transform(key,paired)
+            current=self._manual_transform(key,paired,cell)
             layer["base_angle"]=old.angle_deg
             layer["base_transform"]=old
             changes.append((key,layer,current.dx-old.dx,current.dy-old.dy,
@@ -2595,7 +2731,7 @@ class PCBPrintApp:
             sx=dx*self.preview_scale_mm; sy=-dy*self.preview_scale_mm
             if sx or sy:
                 self.canvas.move(layer["item"],sx,sy)
-            self._transform_preview_hit_regions((key,),paired,layer["center"],angle,sx,sy)
+            self._transform_preview_hit_regions((key,),paired,layer["center"],angle,sx,sy,cell)
         self._commit_raster_layers()
         self._sync_active_transform_fields()
         return True
@@ -2608,6 +2744,16 @@ class PCBPrintApp:
             angle=float(self.angle_var.get().replace(",","."))
         except ValueError:
             messagebox.showerror(APP_NAME,"Offsets and angle must be numeric."); return
+        cell=self._active_grid_cell()
+        if cell is not None:
+            key=self._active_key()
+            if not key: return
+            old=self._manual_transform(key,False,cell)
+            self._set_grid_manual_transform(key,cell,LayerTransform(dx,dy,angle))
+            if not self._apply_transform_to_raster((key,),False,{key:old},cell): self.redraw()
+            self._sync_active_transform_fields()
+            self.status_var.set(f"Transform applied to copy {cell[0]+1},{cell[1]+1}")
+            return
         targets=self._transform_targets(active_only=not self.drag_group_var.get())
         if not targets:
             messagebox.showinfo(APP_NAME,"Select or enable at least one layer."); return
@@ -2629,6 +2775,15 @@ class PCBPrintApp:
         key=self._active_key()
         if not self.doc or not key:
             return
+        cell=self._active_grid_cell()
+        if cell is not None:
+            base=self._manual_transform(key,False,cell)
+            delta=90.0 if direction>0 else -90.0
+            self._set_grid_manual_transform(key,cell,LayerTransform(base.dx,base.dy,base.angle_deg+delta))
+            if not self._apply_transform_to_raster((key,),False,{key:base},cell): self.redraw()
+            self._sync_active_transform_fields()
+            self.status_var.set(f"Copy {cell[0]+1},{cell[1]+1} rotated by 90°")
+            return
         paired=bool(self.active_mirror_copy_var.get())
         store=self.mirror_transforms if paired else self.layer_transforms
         base=store.get(key,self.layer_transforms.get(key,LayerTransform()))
@@ -2642,6 +2797,15 @@ class PCBPrintApp:
 
     def reset_transform(self):
         if not self.doc: return
+        cell=self._active_grid_cell()
+        if cell is not None:
+            key=self._active_key()
+            if not key: return
+            old=self._manual_transform(key,False,cell)
+            self._grid_copy_store().pop((key,*cell),None)
+            if not self._apply_transform_to_raster((key,),False,{key:old},cell): self.redraw()
+            self._sync_active_transform_fields()
+            return
         targets=self._transform_targets(active_only=not self.drag_group_var.get())
         paired=bool(self.active_mirror_copy_var.get())
         store=self.mirror_transforms if paired else self.layer_transforms
@@ -2659,7 +2823,11 @@ class PCBPrintApp:
 
     def _hit_test_preview_layer(self,x,y):
         """Pick a tile from its transformed board boundary, not from dark pixels."""
-        for polygon,key,paired in reversed(getattr(self,"_preview_hit_regions",[])):
+        self._last_hit_grid_cell=None
+        regions=getattr(self,"_preview_hit_regions",[])
+        cells=getattr(self,"_preview_hit_cells",[])
+        for idx in range(len(regions)-1,-1,-1):
+            polygon,key,paired=regions[idx]
             inside=False
             near_boundary=False
             for i,(x1,y1) in enumerate(polygon):
@@ -2676,6 +2844,7 @@ class PCBPrintApp:
                     if x<cross_x:
                         inside=not inside
             if inside or near_boundary:
+                if idx<len(cells): self._last_hit_grid_cell=cells[idx]
                 return key,paired
         return None
 
@@ -2703,16 +2872,20 @@ class PCBPrintApp:
         if not hit:
             self._hide_preview_tooltip()
             return
-        if hit==getattr(self,"_tooltip_target",None):
+        cell=getattr(self,"_last_hit_grid_cell",None) if self._independent_grid_active() else None
+        target=(hit,cell)
+        if target==getattr(self,"_tooltip_target",None):
             return
         self._hide_preview_tooltip()
-        self._tooltip_target=hit
+        self._tooltip_target=target
         key,paired=hit
         label=self.doc.layer_labels.get(key,key)
         if paired:
             label += " — mirrored copy"
+        if cell is not None:
+            label += f" — copy {cell[0]+1},{cell[1]+1}"
         self._tooltip_after_id=self.root.after(450,
-            lambda:self._show_preview_tooltip(event.x_root,event.y_root,label,hit))
+            lambda:self._show_preview_tooltip(event.x_root,event.y_root,label,target))
 
     def _show_preview_tooltip(self,x,y,text,target):
         self._tooltip_after_id=None
@@ -2740,39 +2913,41 @@ class PCBPrintApp:
         # while the user is holding the mouse down.
         self._cancel_raster_restore()
         clicked,clicked_pair=hit
-        old_active=(self._active_key(),bool(self.active_mirror_copy_var.get()))
+        cell=getattr(self,"_last_hit_grid_cell",None) if self._independent_grid_active() else None
+        old_active=(self._active_key(),bool(self.active_mirror_copy_var.get()),self._active_grid_cell())
+        if cell is not None: self.doc._active_grid_copy=cell
         display=next((d for d,k in self._layer_display_to_key.items() if k==clicked),None)
         if display:
             self.active_layer_var.set(display)
         self.active_mirror_copy_var.set(bool(clicked_pair))
-        if old_active!=(clicked,bool(clicked_pair)):
+        if old_active!=(clicked,bool(clicked_pair),cell):
             # Only the lightweight selection overlay changes. Rebuilding the
             # artwork here discarded an already-valid raster at mouse-down.
             self._active_layer_changed(redraw=False)
             self._draw_measurement()
         else:
             self._sync_active_transform_fields()
-        targets=self._transform_targets(active_only=not self.drag_group_var.get(),clicked_key=clicked)
-        source=self.mirror_transforms if clicked_pair else self.layer_transforms
-        starts={k:LayerTransform(source.get(k,self.layer_transforms.get(k,LayerTransform())).dx,
-                                 source.get(k,self.layer_transforms.get(k,LayerTransform())).dy,
-                                 source.get(k,self.layer_transforms.get(k,LayerTransform())).angle_deg) for k in targets}
+        targets={clicked} if cell is not None else self._transform_targets(active_only=not self.drag_group_var.get(),clicked_key=clicked)
+        starts={k:self._manual_transform(k,clicked_pair,cell) for k in targets}
         rotate=bool(getattr(event,"state",0) & 0x0001)  # Shift + left-drag rotates.
         center_screen=next(((sum(x for x,y in poly)/len(poly),sum(y for x,y in poly)/len(poly))
                             for poly,key,pair in self._preview_hit_regions
                             if key==clicked and pair==clicked_pair and len(poly)>=3),
                            (event.x,event.y))
+        if cell is not None:
+            center_screen=self._instance_screen_center(clicked,clicked_pair,cell)
         v=getattr(self,"_view_geometry",None) or {}
         anchor_sheet=(
             (center_screen[0]-v.get("page_x",0))/max(v.get("pxmm",1),1e-9),
             v.get("ph",0)-(center_screen[1]-v.get("page_y",0))/max(v.get("pxmm",1),1e-9))
         self._drag_state={"x":event.x,"y":event.y,"targets":targets,"starts":starts,
-                          "paired":bool(clicked_pair),"mode":"rotate" if rotate else "move",
+                          "paired":bool(clicked_pair),"cell":cell,"mode":"rotate" if rotate else "move",
                           "bounds":self._layout_bounds,"signature":self._tile_signature,
                           "center_sheet":anchor_sheet,"applied_dx":0.0,"applied_dy":0.0,
                           "applied_angles":{k:0.0 for k in targets},"center_screen":center_screen}
         self._hide_preview_tooltip()
-        self._begin_raster_layers(targets,bool(clicked_pair))
+        if cell is None: self._begin_raster_layers(targets,bool(clicked_pair))
+        else: self._begin_raster_layers(targets,bool(clicked_pair),cell)
         self.canvas.configure(cursor="crosshair" if rotate else "fleur")
 
     def _drag_motion(self,event):
@@ -2780,8 +2955,12 @@ class PCBPrintApp:
             return
         if not self._drag_state or self.preview_scale_mm<=0: return
         state=self._drag_state
+        cell=state.get("cell")
+        def begin_layers():
+            if cell is None: return self._begin_raster_layers(state["targets"],state.get("paired",False))
+            return self._begin_raster_layers(state["targets"],state.get("paired",False),cell)
         if getattr(self,"_raster_mode",None)!="layers":
-            self._begin_raster_layers(state["targets"],state.get("paired",False))
+            begin_layers()
         store=self.mirror_transforms if state.get("paired") else self.layer_transforms
         if state["mode"]=="rotate":
             delta_angle=(event.x-state["x"])*0.5
@@ -2789,19 +2968,20 @@ class PCBPrintApp:
                 delta_angle=-delta_angle  # mirror reverses the visible rotation direction
             for key,base in state["starts"].items():
                 direction=-1 if self.sync_pair_var.get() and is_bottom_layer(key) else 1
-                store[key]=LayerTransform(base.dx,base.dy,
-                                          base.angle_deg+direction*delta_angle)
+                value=LayerTransform(base.dx,base.dy,base.angle_deg+direction*delta_angle)
+                if cell is not None: self._set_grid_manual_transform(key,cell,value)
+                else: store[key]=value
             self._layout_bounds=state.get("bounds")
             self._tile_signature=state.get("signature")
             if getattr(self,"_raster_mode",None)!="layers":
-                self._begin_raster_layers(state["targets"],state.get("paired",False))
+                begin_layers()
             if getattr(self,"_raster_mode",None)=="layers":
                 for key in state["targets"]:
-                    current=store[key].angle_deg-state["starts"][key].angle_deg
+                    current=self._manual_transform(key,state.get("paired",False),cell).angle_deg-state["starts"][key].angle_deg
                     change=current-state["applied_angles"].get(key,0.0)
                     if abs(change)>1e-12:
                         self._transform_preview_hit_regions((key,),state.get("paired",False),
-                            state.get("center_screen"),angle=change)
+                            state.get("center_screen"),angle=change,cell=cell)
                         state["applied_angles"][key]=current
                 self._queue_raster_layer_rotation(state)
                 self._draw_active_selection()
@@ -2819,28 +2999,30 @@ class PCBPrintApp:
             dx=round(target_x/step)*step-anchor_x
             dy=round(target_y/step)*step-anchor_y
         for key,base in state["starts"].items():
-            store[key]=LayerTransform(base.dx+dx,base.dy+dy,base.angle_deg)
+            value=LayerTransform(base.dx+dx,base.dy+dy,base.angle_deg)
+            if cell is not None: self._set_grid_manual_transform(key,cell,value)
+            else: store[key]=value
 
         ddx=dx-state["applied_dx"]
         ddy=dy-state["applied_dy"]
         shift_x=ddx*self.preview_scale_mm
         shift_y=-ddy*self.preview_scale_mm
         if getattr(self,"_raster_mode",None)!="layers":
-            self._begin_raster_layers(state["targets"],state.get("paired",False))
+            begin_layers()
         if getattr(self,"_raster_mode",None)=="layers":
             for key in state["targets"]:
-                tag=f"instance::{key}::{int(bool(state['paired']))}"
+                tag=raster_instance_tag(key,state['paired'],cell)
                 layer=self._raster_layer_items.get(tag)
                 if layer:
                     self._queue_raster_layer_move(layer["item"],shift_x,shift_y)
             self._transform_preview_hit_regions(state["targets"],state.get("paired",False),
-                                                dx=shift_x,dy=shift_y)
+                                                dx=shift_x,dy=shift_y,cell=cell)
         else:
             for key in state["targets"]:
-                tag=f"instance::{key}::{int(bool(state['paired']))}"
+                tag=raster_instance_tag(key,state['paired'],cell)
                 self.canvas.move(tag,shift_x,shift_y)
             self._transform_preview_hit_regions(state["targets"],state.get("paired",False),
-                                                dx=shift_x,dy=shift_y)
+                                                dx=shift_x,dy=shift_y,cell=cell)
         self._draw_active_selection()
         state["applied_dx"]=dx
         state["applied_dy"]=dy
@@ -2874,6 +3056,9 @@ class PCBPrintApp:
         self._tile_slots={}; self._tile_slot_cols=1; self._tile_slot_rows=1; self._tile_layout_version=2; self._tile_slot_origin=(0.0,0.0)
         self.tile_offsets={}
         self._layout_bounds=None
+        self.doc._repeat_layout_bounds={}
+        self.doc._grid_copy_transforms={}
+        self.doc._active_grid_copy=(0,0)
         self._layout_anchor_center=None; self._layout_display_shift=[0.0,0.0]
         self.redraw()
 
@@ -2956,6 +3141,7 @@ class PCBPrintApp:
         if not self.doc:
             return
         selected=tuple(sorted(selected))
+        self._repeat_overlap_warning=False
         pair_on=bool(self.mirror_pair_var.get())
         if paper is None:
             try:
@@ -2990,38 +3176,24 @@ class PCBPrintApp:
                                 crosses_on,cs,co,cw,board_w,board_h,
                                 grid_cols,grid_rows,pitch)
             if geometry_signature!=getattr(self,"_tile_geometry_signature",None):
-                restore=getattr(self,"_restore_tile_slots",False)
-                old_offsets=dict(getattr(self,"tile_offsets",{})) if restore else {}
-                old_slots=dict(getattr(self,"_tile_slots",{})) if restore else {}
-                old_version=getattr(self,"_tile_layout_version",1)
-                old_cols=getattr(self,"_tile_slot_cols",1)
-                old_rows=getattr(self,"_tile_slot_rows",1)
-                if restore and old_version>=2 and old_cols==grid_cols and old_rows==grid_rows:
-                    self.tile_offsets=old_offsets
-                    self._tile_slots=old_slots
-                elif restore and old_offsets:
-                    # Migrate profiles made by the earlier append-only placer:
-                    # retain every saved offset, but mark its nearest new grid cell occupied.
-                    self.tile_offsets=old_offsets
-                    self._tile_slots={}
-                    occupied=set()
-                    for instance,offset in sorted(old_offsets.items()):
-                        dx,dy=offset
-                        candidates=sorted(range(grid_cols*grid_rows),key=lambda cell:
-                            ((cell%grid_cols-(grid_cols-1)/2)*pitch-dx)**2 +
-                            (((grid_rows-1)/2-cell//grid_cols)*pitch-dy)**2)
-                        cell=next((c for c in candidates if c not in occupied),None)
-                        if cell is None:
-                            cell=grid_cols*grid_rows+len(occupied)
-                        occupied.add(cell)
-                        self._tile_slots[instance]=cell
-                        row,col=divmod(cell,grid_cols)
-                        self.tile_offsets[instance]=(
-                            (col-(grid_cols-1)/2)*pitch,
-                            ((grid_rows-1)/2-row)*pitch)
-                else:
-                    self.tile_offsets={}
-                    self._tile_slots={}
+                # Annotation and paper settings change slot spacing for NEW
+                # films, not the coordinates of already placed films. Re-map
+                # occupancy to the new grid without rewriting saved offsets.
+                old_offsets=dict(getattr(self,"tile_offsets",{}))
+                self.tile_offsets=old_offsets
+                self._tile_slots={}
+                occupied=set()
+                total=grid_cols*grid_rows
+                for instance,(dx,dy) in sorted(old_offsets.items()):
+                    candidates=sorted(range(total),key=lambda cell:
+                        ((cell%grid_cols-(grid_cols-1)/2)*pitch-dx)**2 +
+                        (((grid_rows-1)/2-cell//grid_cols)*pitch-dy)**2)
+                    cell=next((c for c in candidates if c not in occupied),None)
+                    if cell is None:
+                        cell=total
+                        while cell in occupied: cell+=1
+                    occupied.add(cell)
+                    self._tile_slots[instance]=cell
                 self._tile_slot_cols=grid_cols
                 self._tile_slot_rows=grid_rows
                 self._tile_layout_version=2
@@ -3029,21 +3201,19 @@ class PCBPrintApp:
                 self._restore_tile_slots=False
                 self._tile_geometry_signature=geometry_signature
 
-            # Profiles without a saved grid map are also safely migrated here.
+            # Older profiles can have offsets without saved occupancy.
             if self.tile_offsets and not self._tile_slots:
                 occupied=set()
-                for instance,offset in sorted(self.tile_offsets.items()):
-                    dx,dy=offset
-                    candidates=sorted(range(self._tile_slot_cols*self._tile_slot_rows),key=lambda cell:
+                for instance,(dx,dy) in sorted(self.tile_offsets.items()):
+                    total=self._tile_slot_cols*self._tile_slot_rows
+                    candidates=sorted(range(total),key=lambda cell:
                         ((cell%self._tile_slot_cols-(self._tile_slot_cols-1)/2)*pitch-dx)**2+
                         (((self._tile_slot_rows-1)/2-cell//self._tile_slot_cols)*pitch-dy)**2)
                     cell=next((c for c in candidates if c not in occupied),None)
-                    if cell is None: cell=self._tile_slot_cols*self._tile_slot_rows+len(occupied)
+                    if cell is None:
+                        cell=total
+                        while cell in occupied: cell+=1
                     occupied.add(cell); self._tile_slots[instance]=cell
-                    row,col=divmod(cell,self._tile_slot_cols)
-                    self.tile_offsets[instance]=(
-                        (col-(self._tile_slot_cols-1)/2)*pitch,
-                        ((self._tile_slot_rows-1)/2-row)*pitch)
 
             def cell_position(cell):
                 row,col=divmod(cell,self._tile_slot_cols)
@@ -3119,13 +3289,38 @@ class PCBPrintApp:
             self._layout_bounds=compute_layout_bounds(self.doc,set(selected),base,
                 self.mirror_bottom_var.get(),self.negative_var.get(),frame_on,fw,
                 crosses_on,cs,co,fo,pair_on)
+            # A repeated grid uses its layout bounds for spacing as well as
+            # centering. Freeze that reference when the grid is created, so
+            # checking a frame or marks doesn't move every existing copy.
+            if len(selected)==1 and not pair_on:
+                try:
+                    repeat_cols=max(1,min(30,int(self.cols_var.get())))
+                    repeat_rows=max(1,min(30,int(self.rows_var.get())))
+                except (AttributeError,TypeError,ValueError):
+                    repeat_cols=repeat_rows=1
+                if repeat_cols>1 or repeat_rows>1:
+                    cache=getattr(self.doc,"_repeat_layout_bounds",None)
+                    if cache is None:
+                        cache={}; self.doc._repeat_layout_bounds=cache
+                    cache_key=(selected[0],repeat_cols,repeat_rows)
+                    actual=self._layout_bounds
+                    self._layout_bounds=cache.setdefault(cache_key,actual)
+                    aw=actual[2]-actual[0]; ah=actual[3]-actual[1]
+                    bw=self._layout_bounds[2]-self._layout_bounds[0]
+                    bh=self._layout_bounds[3]-self._layout_bounds[1]
+                    self._repeat_overlap_warning=((repeat_cols>1 and aw>bw+gap+1e-6) or
+                                                  (repeat_rows>1 and ah>bh+gap+1e-6))
         except Exception:
             self._layout_bounds=None
 
-    def _manual_transform(self,key,paired=False):
+    def _manual_transform(self,key,paired=False,cell=None):
         regular=getattr(self,"layer_transforms",{}).get(key,LayerTransform())
         if paired:
             return getattr(self,"mirror_transforms",{}).get(key,regular)
+        if cell is not None:
+            extra=getattr(self.doc,"_grid_copy_transforms",{}).get((key,*cell),LayerTransform())
+            return LayerTransform(regular.dx+extra.dx,regular.dy+extra.dy,
+                                  regular.angle_deg+extra.angle_deg,regular.mirror_x)
         return regular
 
     def _effective_transforms(self, selected, include_manual=True):
@@ -3347,6 +3542,7 @@ class PCBPrintApp:
         self._raster_layer_items={}
         self.canvas.delete("all")
         self._preview_hit_regions=[]
+        self._preview_hit_cells=[]
         if not self.doc:
             self._view_geometry=None
             self._hide_preview_scrollbars()
@@ -3435,6 +3631,9 @@ class PCBPrintApp:
             self.status_var.set(f"Layers placed in separate tiles: {len(output)}")
         else:
             self.status_var.set(f"Photomask film: {self.doc.layer_labels.get(next(iter(output)), '')}")
+        if getattr(self,"_repeat_overlap_warning",False):
+            self.status_var.set(self.status_var.get()+
+                " | Repeated films or marks may overlap; increase tile gap or auto-arrange.")
         cw_canvas=max(1,self.canvas.winfo_width())
         ch_canvas=max(1,self.canvas.winfo_height())
         base_pxmm=max(0.05,min((cw_canvas-70)/pw,(ch_canvas-70)/ph))
@@ -3484,6 +3683,10 @@ class PCBPrintApp:
                 ox=page_x+x0*pxmm+col*(bw+gap)*scale*pxmm
                 oy=page_y+ph*pxmm-(y0+row*(bh+gap)*scale)*pxmm
                 mirror_copy=mirror_alternates and (col%2==1)
+                repeats_active=len(output)==1 and not pair_on and (cols>1 or rows>1)
+                cell_effective=grid_cell_transforms(effective,getattr(self.doc,"_grid_copy_transforms",{}) if repeats_active else None,output,row,col)
+                independent=self._independent_grid_active()
+                raster_cell=(row,col) if independent else None
                 # Keep offscreen primitives in the retained scene so the raster
                 # cache still contains the full virtual sheet for later panning.
                 preview_transformers={}
@@ -3493,7 +3696,7 @@ class PCBPrintApp:
                     if transformer is None:
                         transformer=_make_preview_transform(
                             self.doc,layer_key,
-                            effective.get((layer_key,bool(paired)),LayerTransform()),
+                            cell_effective.get((layer_key,bool(paired)),LayerTransform()),
                             mirror_bottom,mirror_copy,paired)
                         preview_transformers[cache_key]=transformer
                     return transformer
@@ -3509,6 +3712,7 @@ class PCBPrintApp:
                     hit_poly=[map_preview(x,y,hit_key,hit_pair) for x,y in
                               ((minx,miny),(maxx,miny),(maxx,maxy),(minx,maxy))]
                     self._preview_hit_regions.append((hit_poly,hit_key,hit_pair))
+                    self._preview_hit_cells.append((row,col))
                     if frame_enabled and fw>0:
                         frame_extent=fo+fw
                         frame_poly=[map_preview(x,y,hit_key,hit_pair) for x,y in
@@ -3517,6 +3721,7 @@ class PCBPrintApp:
                              (maxx+frame_extent,maxy+frame_extent),
                              (minx-frame_extent,maxy+frame_extent))]
                         self._preview_hit_regions.append((frame_poly,hit_key,hit_pair))
+                        self._preview_hit_cells.append((row,col))
 
                 # For a negative image the background is a separate board-area
                 # fill. The optional registration frame is outside this area.
@@ -3525,7 +3730,7 @@ class PCBPrintApp:
                         minx,miny,maxx,maxy=layer_board_bounds(self.doc,bgkey)
                         bg=[map_preview(minx,miny,bgkey,paired),map_preview(maxx,miny,bgkey,paired),
                             map_preview(maxx,maxy,bgkey,paired),map_preview(minx,maxy,bgkey,paired)]
-                        self.canvas.create_polygon(*bg,fill="#080808",outline="",tags=("mask_background",f"layer::{bgkey}",f"instance::{bgkey}::{int(paired)}"))
+                        self.canvas.create_polygon(*bg,fill="#080808",outline="",tags=("mask_background",f"layer::{bgkey}",raster_instance_tag(bgkey,paired,raster_cell)))
 
                 source_views={(pkey,paired):(-1e30,-1e30,1e30,1e30)
                               for pkey,paired in preview_instances}
@@ -3541,7 +3746,7 @@ class PCBPrintApp:
                         view_minx,view_miny,view_maxx,view_maxy=source_views[(p.key,paired)]
                         white=primitive_is_white(p,negative_mode)
                         color="#ffffff" if white else "#080808"
-                        tags=("primitive",f"layer::{p.key}",f"instance::{p.key}::{int(paired)}")
+                        tags=("primitive",f"layer::{p.key}",raster_instance_tag(p.key,paired,raster_cell))
                         if p.kind=="circle":
                             cx,cy=p.pts[0]
                             r=abs(p.pts[1][0])
@@ -3588,7 +3793,7 @@ class PCBPrintApp:
                         frame.extend([frame[0]])
                         coords=[v for xy in frame for v in xy]
                         self.canvas.create_line(*coords,fill="#000000",
-                            width=max(1,fw*scale*pxmm),joinstyle="miter",tags=("frame",f"layer::{pkey}",f"instance::{pkey}::{int(paired)}"))
+                            width=max(1,fw*scale*pxmm),joinstyle="miter",tags=("frame",f"layer::{pkey}",raster_instance_tag(pkey,paired,raster_cell)))
 
                 # Registration marks are part of each film's artwork cache.
                 for pkey,paired in preview_instances:
@@ -3600,7 +3805,7 @@ class PCBPrintApp:
                             for x1,y1,x2,y2 in _cross_points(cx,cy,cs):
                                 X1,Y1=map_preview(x1,y1,pkey,paired); X2,Y2=map_preview(x2,y2,pkey,paired)
                                 self.canvas.create_line(X1,Y1,X2,Y2,fill="#000000",
-                                    width=max(1,cw*scale*pxmm),tags=("registration",f"layer::{pkey}",f"instance::{pkey}::{int(paired)}"))
+                                    width=max(1,cw*scale*pxmm),tags=("registration",f"layer::{pkey}",raster_instance_tag(pkey,paired,raster_cell)))
 
         self.canvas.create_text(page_x+8,page_y+8,anchor="nw",
             text=f"{paper}  |  {self.doc.width:.2f} × {self.doc.height:.2f} mm  |  {cols} × {rows}",
@@ -3702,7 +3907,12 @@ class PCBPrintApp:
         pad=max(frame_clear,cross_clear,0.6)*self.preview_scale_mm+4.0
         # Each board polygon is followed by its optional frame hit polygon.
         regions=getattr(self,"_preview_hit_regions",())
-        for poly,k,is_pair in regions[::2 if frame_on else 1]:
+        cells=getattr(self,"_preview_hit_cells",[])
+        active_cell=self._active_grid_cell()
+        for idx in range(0,len(regions),2 if frame_on else 1):
+            poly,k,is_pair=regions[idx]
+            if active_cell is not None and (idx>=len(cells) or cells[idx]!=active_cell):
+                continue
             if k!=key or bool(is_pair)!=paired or len(poly)!=4:
                 continue
             p0,p1,p2,p3=poly
@@ -3721,6 +3931,8 @@ class PCBPrintApp:
             left=min(x for x,y in outline); top=min(y for x,y in outline)
             badge_x=max(view["page_x"]+2,left); badge_y=max(view["page_y"]+2,top-20)
             text="ACTIVE · "+self.doc.layer_labels.get(key,key)+( " · mirrored" if paired else "")
+            if active_cell is not None:
+                text+=f" · copy {active_cell[0]+1},{active_cell[1]+1}"
             text_id=self.canvas.create_text(badge_x+5,badge_y+3,anchor="nw",text=text,
                 fill="#ffffff",font=("Segoe UI",8,"bold"),tags=tags)
             box=self.canvas.bbox(text_id)
@@ -4184,7 +4396,7 @@ class PCBPrintApp:
         self._draw_measurement()
         return True
 
-    def _begin_raster_layers(self,keys,paired):
+    def _begin_raster_layers(self,keys,paired,cell=None):
         if Image is None or ImageTk is None or not hasattr(self,"canvas"):
             return False
         try:
@@ -4198,7 +4410,7 @@ class PCBPrintApp:
             self._cancel_raster_cache()
             return False
         self._cancel_raster_cache()
-        instance_tags=[f"instance::{key}::{int(bool(paired))}" for key in keys]
+        instance_tags=[raster_instance_tag(key,paired,cell) for key in keys]
         transform=getattr(self,"_raster_scene_transform",(0.5,0.0,0.0))
         factor,left_view,top_view=transform
         target_tags=set(instance_tags)
@@ -4225,10 +4437,10 @@ class PCBPrintApp:
             cropped=canonical_crop.resize((out_w,out_h),Image.Resampling.LANCZOS)
             screen_left=left_view+left*factor
             screen_top=top_view+top*factor
-            current_transform=self._manual_transform(key,paired)
+            current_transform=self._manual_transform(key,paired,cell)
             layer_sources[tag]={"image":cropped,"canonical_image":canonical_crop,
                                 "canonical_origin":(left,top),"origin":(screen_left,screen_top),
-                                "center":self._instance_screen_center(key,paired),
+                                "center":self._instance_screen_center(key,paired,cell),
                                 "base_angle":current_transform.angle_deg,
                                 "base_transform":current_transform,
                                 "view_transform":transform}
@@ -4255,9 +4467,12 @@ class PCBPrintApp:
         self._draw_measurement()
         return True
 
-    def _instance_screen_center(self,key,paired):
-        for polygon,layer,is_pair in reversed(getattr(self,"_preview_hit_regions",())):
-            if layer==key and bool(is_pair)==bool(paired) and polygon:
+    def _instance_screen_center(self,key,paired,cell=None):
+        regions=getattr(self,"_preview_hit_regions",())
+        cells=getattr(self,"_preview_hit_cells",())
+        for idx in range(len(regions)-1,-1,-1):
+            polygon,layer,is_pair=regions[idx]
+            if layer==key and bool(is_pair)==bool(paired) and polygon and (cell is None or (idx<len(cells) and cells[idx]==cell)):
                 return (sum(x for x,y in polygon)/len(polygon),
                         sum(y for x,y in polygon)/len(polygon))
         view=getattr(self,"_view_geometry",None) or {}
@@ -4384,11 +4599,11 @@ class PCBPrintApp:
     def _rotate_raster_layers(self,state):
         store=self.mirror_transforms if state.get("paired") else self.layer_transforms
         for key in state["targets"]:
-            tag=f"instance::{key}::{int(bool(state['paired']))}"
+            tag=raster_instance_tag(key,state['paired'],state.get('cell'))
             layer=self._raster_layer_items.get(tag)
             if not layer:
                 continue
-            current=store.get(key,state["starts"][key])
+            current=self._manual_transform(key,state.get("paired",False),state.get("cell")) if state.get("cell") is not None else store.get(key,state["starts"][key])
             angle=current.angle_deg-layer["base_angle"]
             cx,cy=layer["center"]
             left,top=layer["origin"]
@@ -4458,28 +4673,75 @@ class PCBPrintApp:
         transform=getattr(self,"_raster_scene_transform",(0.5,0.0,0.0))
         factor,left_view,top_view=transform
         canonical_size=self._raster_static_cache.size
-        updated={}
+        pending={}
         for tag,layer in self._raster_layer_items.items():
+            key,paired,cell=decode_raster_instance_tag(tag)
+            current=self._manual_transform(key,paired,cell)
+            base=layer["base_transform"]
+            center_screen=layer["center"]
+            center_source=((center_screen[0]-left_view)/factor,
+                           (center_screen[1]-top_view)/factor)
             try:
-                key_and_pair=tag[len("instance::"):]
-                key,pair_text=key_and_pair.rsplit("::",1)
-                paired=bool(int(pair_text))
-                current=self._manual_transform(key,paired)
-                base=layer["base_transform"]
-                center_screen=layer["center"]
-                center_source=((center_screen[0]-left_view)/factor,
-                               (center_screen[1]-top_view)/factor)
                 canonical_image,origin=self._rotate_raster_crop(
                     layer["canonical_source"],layer["canonical_origin"],center_source,
                     current.angle_deg-base.angle_deg)
-                dx=(current.dx-base.dx)*self.preview_scale_mm/factor
-                dy=-(current.dy-base.dy)*self.preview_scale_mm/factor
-                origin=(origin[0]+dx,origin[1]+dy)
+            except MemoryError:
+                self.redraw(); self._cancel_raster_cache()
+                self._fallback_to_vector_preview("Not enough memory to preserve the moved template")
+                return False
+            dx=(current.dx-base.dx)*self.preview_scale_mm/factor
+            dy=-(current.dy-base.dy)*self.preview_scale_mm/factor
+            pending[tag]=(canonical_image,(origin[0]+dx,origin[1]+dy))
+        # Expand the shared canonical scene before committing any portion of a
+        # film outside it. All instance and background images must move by the
+        # same amount, and the viewport transform must compensate for that move.
+        minx=miny=0; maxx,maxy=canonical_size
+        for image,(x,y) in pending.values():
+            box=image.getbbox()
+            if box:
+                x=int(round(x)); y=int(round(y))
+                minx=min(minx,x+box[0]); miny=min(miny,y+box[1])
+                maxx=max(maxx,x+box[2]); maxy=max(maxy,y+box[3])
+        if minx<0 or miny<0 or maxx>canonical_size[0] or maxy>canonical_size[1]:
+            shift_x=-minx; shift_y=-miny
+            new_size=(maxx-minx,maxy-miny)
+            # Expansion briefly keeps both old and new cache images alive.
+            estimate=(canonical_size[0]*canonical_size[1]+new_size[0]*new_size[1])*4*(3+len(self._raster_instance_cache))
+            if estimate>RASTER_CACHE_LIMIT_BYTES:
+                # Rebuild from the exact model and let the normal cache budget
+                # choose vector fallback rather than silently clipping artwork.
+                self.redraw()
+                return False
+            try:
+                def expanded(image):
+                    result=Image.new("RGBA",new_size,(0,0,0,0))
+                    result.alpha_composite(image,(shift_x,shift_y))
+                    return result
+                new_static=expanded(self._raster_static_cache)
+                new_instances={tag:expanded(image) for tag,image in self._raster_instance_cache.items()}
+            except MemoryError:
+                self.redraw(); self._cancel_raster_cache()
+                self._fallback_to_vector_preview("Not enough memory to preserve the moved template")
+                return False
+            self._raster_static_cache=new_static
+            self._raster_instance_cache=new_instances
+            self._raster_instance_bounds={tag:image.getbbox() for tag,image in new_instances.items()}
+            canonical_size=new_size
+            left_view-=shift_x*factor; top_view-=shift_y*factor
+            transform=(factor,left_view,top_view)
+            self._raster_scene_transform=transform
+            pending={tag:(image,(origin[0]+shift_x,origin[1]+shift_y))
+                     for tag,(image,origin) in pending.items()}
+        updated={}
+        try:
+            for tag,(image,origin) in pending.items():
                 full=Image.new("RGBA",canonical_size,(0,0,0,0))
-                self._paste_raster_clipped(full,canonical_image,*origin)
+                self._paste_raster_clipped(full,image,*origin)
                 updated[tag]=full
-            except Exception:
-                continue
+        except MemoryError:
+            self.redraw(); self._cancel_raster_cache()
+            self._fallback_to_vector_preview("Not enough memory to preserve the moved template")
+            return False
         self._raster_instance_cache.update(updated)
         self._raster_instance_bounds.update({tag:image.getbbox() for tag,image in updated.items()})
         scene=self._raster_static_cache.copy()
@@ -4556,6 +4818,24 @@ class PCBPrintApp:
             self.status_var.set(reason+"; using vector preview. Reduce quality or window size.")
         self._draw_measurement()
 
+    def _canvas_artwork_bounds(self):
+        """Return full Canvas geometry bounds, including off-screen artwork."""
+        bounds=[]
+        if not hasattr(self.canvas,"bbox"):
+            return None
+        for tag in ("primitive","frame","registration","mask_background"):
+            box=self.canvas.bbox(tag)
+            if box: bounds.append(box)
+        # When a cache is rebuilt while zoomed in, capture the entire page as
+        # well, so a later zoom-out does not reveal a cut-off sheet or grid.
+        view=getattr(self,"_view_geometry",None)
+        if view:
+            x=view["page_x"]; y=view["page_y"]; px=view["pxmm"]
+            bounds.append((x-8,y-8,x+view["pw"]*px+8,y+view["ph"]*px+8))
+        if not bounds: return None
+        return (min(b[0] for b in bounds),min(b[1] for b in bounds),
+                max(b[2] for b in bounds),max(b[3] for b in bounds))
+
     def _cache_raster_scene(self):
         """Start a cooperative, chunked Canvas snapshot; never stall the UI for seconds."""
         self._raster_cache_after=None
@@ -4566,7 +4846,25 @@ class PCBPrintApp:
             width=max(1,int(self.canvas.winfo_width()))
             height=max(1,int(self.canvas.winfo_height()))
             scale=float(getattr(self,"_raster_scene_scale",2.0))
-            raster_size=(max(1,int(round(width*scale))),max(1,int(round(height*scale))))
+            # Include off-screen films as well as the viewport. Otherwise a
+            # rebuild captures only their visible part and moving them back
+            # later exposes a permanently cropped cached bitmap.
+            view=(1.0,0.0,0.0,width,height) if quality_refresh else (
+                max(0.01,float(self.zoom)),float(self.pan_x),float(self.pan_y),width,height)
+            zoom,pan_x,pan_y,_,_=view
+            box=(getattr(self,"_raster_refresh_artwork_bounds",None) if quality_refresh
+                 else self._canvas_artwork_bounds())
+            left=top=0; right=width; bottom=height
+            if box:
+                def ux(x): return width/2.0+(x-width/2.0-pan_x)/zoom
+                def uy(y): return height/2.0+(y-height/2.0-pan_y)/zoom
+                left=min(0,math.floor(ux(box[0]))-4)
+                top=min(0,math.floor(uy(box[1]))-4)
+                right=max(width,math.ceil(ux(box[2]))+4)
+                bottom=max(height,math.ceil(uy(box[3]))+4)
+            raster_size=(max(1,int(math.ceil((right-left)*scale))),
+                         max(1,int(math.ceil((bottom-top)*scale))))
+            cache_view=(zoom,pan_x+zoom*left,pan_y+zoom*top,width,height)
             items=list(self.canvas.find_all())
             # Every instance uses a full RGBA bitmap, in addition to the scene,
             # static background and at least one temporary working buffer.
@@ -4589,8 +4887,7 @@ class PCBPrintApp:
             self._raster_cache_state={
                 "items":items,"index":0,"size":raster_size,"view_size":(width,height),
                 "scale":scale,"scene":scene,"quality_refresh":quality_refresh,
-                "view_transform":((1.0,0.0,0.0,width,height) if quality_refresh else
-                    (max(0.01,float(self.zoom)),float(self.pan_x),float(self.pan_y),width,height)),
+                "view_transform":cache_view,
                 "scene_draw":ImageDraw.Draw(scene),"static":static,
                 "static_draw":ImageDraw.Draw(static),"instances":{},"generation":id(items),
                 "item_errors":0,"first_item_error":None,
@@ -4712,6 +5009,7 @@ class PCBPrintApp:
             placeholder_photo=ImageTk.PhotoImage(old_preview,master=self.canvas)
             self.redraw()  # regenerate vector geometry at the current zoom/pan
             self._cancel_raster_cache()  # replace redraw's default-quality cache job
+            self._raster_refresh_artwork_bounds=self._canvas_artwork_bounds()
             self.canvas.itemconfigure("all",state="hidden")
             self._raster_placeholder_photo=placeholder_photo
             self._raster_placeholder_item=self.canvas.create_image(
@@ -4821,6 +5119,10 @@ class PCBPrintApp:
             "The imported project has warnings; artwork may be incomplete or approximate.\n\n"+
             details+"\n\nContinue output anyway?")
 
+    def _grid_output_transforms(self,selected,cols,rows,pair_on):
+        if len(selected)!=1 or pair_on or (cols<=1 and rows<=1): return None
+        return getattr(self.doc,"_grid_copy_transforms",None)
+
     def _write_active_sheet_pdf(self,path):
         cols,rows,gap,margin,paper,landscape,fit=self._settings()
         fw,fo,cs,co,cw=self._photo_settings()
@@ -4839,7 +5141,8 @@ class PCBPrintApp:
             frame_enabled=self.frame_var.get(),frame_width=fw,frame_offset=fo,
             crosses_enabled=self.crosses_var.get(),cross_size=cs,cross_offset=co,cross_width=cw,
             layout_bounds_override=layout,mirror_pair_enabled=pair_on,
-            layout_origin_shift=tuple(self._layout_display_shift))
+            layout_origin_shift=tuple(self._layout_display_shift),
+            grid_transforms=self._grid_output_transforms(selected,cols,rows,pair_on))
 
     def export_pdf(self):
         pages=[p for p in self._sheet_pages if p.get("doc") and p.get("print_enabled",True)]
@@ -4937,7 +5240,8 @@ class PCBPrintApp:
                     printer_name=self.printer_var.get() or None,
                     devmode=self._printer_devmodes.get(self.printer_var.get()),
                     layout_bounds_override=bounds,
-                    layout_origin_shift=tuple(self._layout_display_shift))
+                    layout_origin_shift=tuple(self._layout_display_shift),
+                    grid_transforms=self._grid_output_transforms(selected,cols,rows,pair_on))
                 self.status_var.set(f"Sent through GDI: {self.printer_var.get() or 'default printer'} · {paper} · {scale*100:.1f}%")
                 return
 
@@ -4954,7 +5258,8 @@ class PCBPrintApp:
                 frame_enabled=self.frame_var.get(),frame_width=fw,frame_offset=fo,
                 crosses_enabled=self.crosses_var.get(),cross_size=cs,cross_offset=co,cross_width=cw,
                 layout_bounds_override=bounds,mirror_pair_enabled=pair_on,
-                layout_origin_shift=tuple(self._layout_display_shift))
+                layout_origin_shift=tuple(self._layout_display_shift),
+                grid_transforms=self._grid_output_transforms(selected,cols,rows,pair_on))
             # CUPS defaults may fit a PDF to the selected media. Request no
             # scaling so the board artwork remains 1:1; printer margins can
             # still clip page edges on some devices.
@@ -5048,14 +5353,18 @@ class PCBPrintApp:
                     bounds=compute_layout_bounds(self.doc,{key},transforms,self.mirror_bottom_var.get(),
                         self.negative_var.get(),self.frame_var.get(),fw,self.crosses_var.get(),cs,co,fo,True)
                 else:
+                    if len(keys)==1 and (cols>1 or rows>1):
+                        self._prepare_tile_layout({key},paper,landscape,margin,gap)
                     transforms=self._effective_transforms({key})
-                    bounds=None
+                    bounds=self._layout_bounds if len(keys)==1 and (cols>1 or rows>1) else None
                 scale=write_pdf(self.doc,str(out),{key},cols,rows,gap,margin,paper,landscape,fit,
                     self.mirror_alt_var.get(),self.mirror_bottom_var.get(),False,
                     negative_mask=self.negative_var.get(),transforms=transforms,
                     frame_enabled=self.frame_var.get(),frame_width=fw,frame_offset=fo,
                     crosses_enabled=self.crosses_var.get(),cross_size=cs,cross_offset=co,cross_width=cw,
-                    layout_bounds_override=bounds,mirror_pair_enabled=pair_on)
+                    layout_bounds_override=bounds,mirror_pair_enabled=pair_on,
+                    layout_origin_shift=tuple(self._layout_display_shift) if bounds is not None and not pair_on else (0.0,0.0),
+                    grid_transforms=self._grid_output_transforms({key},cols,rows,pair_on) if len(keys)==1 else None)
                 made.append(out.name)
         except Exception as e:
             messagebox.showerror(APP_NAME,f"Could not export all layers: {e}")
@@ -5098,7 +5407,8 @@ class PCBPrintApp:
                     mirror_pair_enabled=pair_on,paper=paper,landscape=landscape,
                     cols=cols,rows=rows,gap=gap,margin=margin,fit=fit,
                     mirror_alt=self.mirror_alt_var.get(),
-                    layout_origin_shift=tuple(self._layout_display_shift))
+                    layout_origin_shift=tuple(self._layout_display_shift),
+                    grid_transforms=self._grid_output_transforms(selected,cols,rows,pair_on))
                 made.append(out)
             if not made:
                 raise ValueError("No templates are enabled for export on the selected sheets.")

@@ -12,7 +12,7 @@ body:
     attributes:
       label: App version
       description: See VERSION.txt or Help/About if available.
-      placeholder: 1.4.59
+      placeholder: 1.4.61
     validations:
       required: true
   - type: dropdown
