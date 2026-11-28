@@ -14,12 +14,10 @@ Thanks for helping improve Gerber Film Layout.
 Run these from the repository root:
 
 ```bash
-python3 -m py_compile diptrace_print.py gerber_x2.py windows_print.py selftest.py
-python3 selftest.py
-python3 diptrace_print.py --check tests/fixtures/sample_gerber_set.zip
+bash test_linux.sh
 ```
 
-The CI print paths are mocked. Verify real CUPS/Windows queues and printer-specific behavior separately before relying on a driver-related change.
+On Windows, use `test_windows.bat` for the non-GUI checks. On Linux, GUI checks require Xvfb and xauth. The CI print paths are mocked. Verify real CUPS/Windows queues and printer-specific behavior separately before relying on a driver-related change.
 
 ## Pull requests
 

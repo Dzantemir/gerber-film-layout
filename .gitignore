@@ -1,0 +1,23 @@
+# Python bytecode / virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Build and release artifacts
+build/
+dist/
+*.spec
+*.exe
+gerber-film-layout-*.zip
+
+# Local editor / OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Temporary files and local logs
+*.tmp
+*.log

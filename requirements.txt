@@ -1,4 +1,4 @@
-# Pillow supplies temporary raster previews during interactive pan/zoom/drag; exports remain vector.
+# Pillow supplies the cached raster preview; exports remain vector.
 Pillow>=9.2
 # TkinterDnD2 is bundled in vendor/ so drag-and-drop works without pip setup.
 # On Windows, PyWin32 is only required for direct GDI printing and driver settings.

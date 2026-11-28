@@ -1,8 +1,24 @@
 Gerber Film Layout (PCB Print)
-Version: 1.4.41
+Version: 1.4.59
 
 Highlights:
-- Preview uses per-layer indexing and culling; pan, zoom, and layer movement/rotation temporarily use a raster proxy, then restore exact vectors.
+- Avoid rebuilding PCB vectors when zooming across scrollbar thresholds, fitting the view, or selecting another film by clicking it. The blue selection indicator is a lightweight separate overlay.
+- Fixed Bottom-layer mirroring on copy, G54Dnn aperture selection, circular profile bounds and thin PDF strokes.
+- Fixed Windows GDI negative field and annotations for copied templates; actual Windows printer/driver still needs testing.
+- SVG export now uses the selected physical paper, grid and layout like PDF. Output beyond sheet margins is rejected.
+- Import warnings are shown and require confirmation before output; incomplete Gerber features may still be approximated.
+- Large raster caches fall back to a vector preview instead of attempting an unsafe allocation.
+- Added Ctrl+N for a new virtual sheet and Ctrl+W to close the current sheet, with shortcuts shown in File and Help.
+- Sheet tabs now have close buttons and a + tab to add a virtual sheet. Closing populated sheets asks for confirmation.
+- Raster preview quality now offers 1× and 8× as well as 2×, 3× and 4×; 8× can require substantial memory.
+- Fixed missing sheet grid at a template’s previous position after dragging.
+- Faster template dragging: fixed the Tk raster-layer transition and repeated rebuilds; motion of cached images now targets up to 60 Hz.
+- Fixed oversized circular Gerber flashes after copy/paste in preview and vector output. Recreate previously corrupted copies from the original source.
+- Fixed Copy/Paste to keep the physical paper size separate from each copied template's own footprint; frame, registration marks, negative fields, transforms, and layout bounds now follow the template rather than the full virtual page.
+- Preserved pointer-positioned paste on virtual sheets, clamped to printable margins when the template fits, and synchronized virtual-page bounds when paper size/orientation changes.
+- Added GUI smoke coverage for copy → new sheet → paste, single raster instance, vector PDF output, and independent sheet switching.
+- Added tabbed virtual sheets for multiple Gerber projects, drag-and-drop sheet assignment, per-sheet/per-template print inclusion, per-template mirroring, and copy/cut/paste/delete. PDF/SVG and printing honor enabled sheets and templates; vector output is preserved.
+- Raster preview quality is configurable at 1×, 2×, 3×, 4×, or 8×, with an idle refresh at the selected level.
 - The sidebar mouse wheel scrolls a tab only when its content exceeds the visible height; short groups and the tab strip stay fixed.
 - Horizontal and vertical preview scrollbars appear automatically when the virtual sheet exceeds the viewport.
 - Added a saved setting to show or hide the preview zoom-control panel from View menu or App settings.

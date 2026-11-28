@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Create a clean, reproducible source ZIP for a GitHub release."""
+"""Create a clean source ZIP for a GitHub release."""
 from __future__ import annotations
 
 import argparse
@@ -8,7 +8,8 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-EXCLUDED_DIRS = {".git", ".venv", "venv", "__pycache__", "build", "dist", "out", "target"}
+EXCLUDED_DIRS = {".git", ".venv", "venv", "__pycache__", "build", "dist", "out", "target",
+                 ".pytest_cache", ".mypy_cache", ".ruff_cache", ".vscode", ".idea"}
 
 
 def project_version() -> str:
@@ -26,9 +27,11 @@ def build_archive(output: Path) -> int:
     with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
         for path in sorted(ROOT.rglob("*")):
             relative = path.relative_to(ROOT)
-            if not path.is_file() or any(part in EXCLUDED_DIRS for part in relative.parts):
+            if path.resolve() == output or not path.is_file() or any(part in EXCLUDED_DIRS for part in relative.parts):
                 continue
-            if path.suffix in {".pyc", ".pyo", ".tmp", ".log"}:
+            if (path.suffix in {".pyc", ".pyo", ".tmp", ".log", ".bak"}
+                    or path.name in {".DS_Store", "Thumbs.db", "desktop.ini"}
+                    or (len(relative.parts) == 1 and path.match("gerber-film-layout-*.zip"))):
                 continue
             archive.write(path, Path("gerber-film-layout") / relative)
             count += 1

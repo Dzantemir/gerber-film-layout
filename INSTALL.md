@@ -4,7 +4,7 @@
 
 - Python 3.10 or newer.
 - Tkinter for the GUI. Install it from your operating system package manager; do not try to install Tkinter with `pip`.
-- Pillow (`Pillow>=9.2`) is used for temporary raster previews during pan, zoom, and layer drag/rotation; settled previews and PDF/SVG exports remain vector. Install it with `python -m pip install -r requirements.txt` (or through your OS packages).
+- Pillow (`Pillow>=9.2`) enables the cached raster preview. Without it, the preview falls back to slower vector rendering. PDF/SVG exports remain vector. Install it with `python -m pip install -r requirements.txt` (or through your OS packages).
 - Native file drag-and-drop support is bundled under `vendor/`.
 
 ## Linux
@@ -40,7 +40,7 @@ python3 diptrace_print.py --check tests/fixtures/sample_gerber_set.zip
 ## Windows 10/11
 
 1. Install Python 3.10+ with **Tcl/Tk and IDLE** enabled.
-2. Install runtime packages (Pillow enables the fast temporary raster preview):
+2. Install runtime packages (Pillow enables the cached raster preview):
 
    ```powershell
    py -3 -m pip install -r requirements.txt
@@ -61,18 +61,18 @@ The executable is written to `dist/GerberFilmLayout.exe`.
 
 ## Self-test
 
-Linux/macOS:
+Linux:
 
 ```bash
-python3 -m py_compile diptrace_print.py gerber_x2.py windows_print.py selftest.py
-python3 selftest.py
+bash test_linux.sh
 ```
+
+Install `xvfb` and `xauth` to include the Tk GUI tests.
 
 Windows:
 
 ```powershell
-py -3 -m py_compile diptrace_print.py gerber_x2.py windows_print.py selftest.py
-py -3 selftest.py
+test_windows.bat
 ```
 
 The print tests are mocked. Verify driver-specific options, physical scale, polarity, and registration on a real printer before production use.

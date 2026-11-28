@@ -420,7 +420,10 @@ def parse_gerber(data: bytes, filename: str) -> GLayer:
             region_pts=[]; in_region=False; continue
         if upper in ("G70",): unit_scale=25.4; continue
         if upper in ("G71",): unit_scale=1.0; continue
-        if upper in ("G74","G75","G04","M00","M01","M02","M30","G54") or upper.startswith("G54"):
+        if upper == "G74":
+            saw_unsupported.add("G74 single-quadrant arcs may be interpreted incorrectly; verify the artwork against a trusted Gerber viewer.")
+            continue
+        if upper in ("G75","G04","M00","M01","M02","M30","G54"):
             continue
         if upper.startswith("SR"):
             close_sr()

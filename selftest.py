@@ -22,6 +22,17 @@ if gerber_zip.exists():
     assert diptrace_print.mirror_partner("gerber:copper_top", gdoc.layer_labels) == "gerber:copper_bottom"
     assert {"gerber:copper_top", "gerber:profile"}.issubset(gdoc.default_on)
     assert "gerber:drill_pth" not in gdoc.default_on  # drilling remains opt-in and separate
+    _doc_copy=diptrace_print.BoardDoc(gdoc.filename,gdoc.units,gdoc.board_bounds,
+        list(gdoc.primitives),dict(gdoc.layer_labels),dict(gdoc.layer_counts),
+        list(gdoc.warnings),gdoc.source_format,set(gdoc.default_on))
+    _restored_doc,_removed=diptrace_print.PCBPrintApp._restore_sheet_template_edits(_doc_copy,{
+        "removed_source_layers":["gerber:copper_top"],
+        "custom_templates":[{"key":"template:copy","label":"Copied copper",
+            "bounds":[5.0,6.0,25.0,26.0],"primitives":[
+            {"kind":"circle","pts":[[10,10],[1,0]],"width":0.1,"fill":True}]}]})
+    assert "gerber:copper_top" not in _restored_doc.layer_labels and "template:copy" in _restored_doc.layer_labels
+    assert _restored_doc.layer_bounds["template:copy"]==(5.0,6.0,25.0,26.0)
+    assert _removed=={"gerber:copper_top"}
 
     # Drop parsing accepts Tcl-quoted paths, ZIP projects, file sets, and project folders.
     if diptrace_print.tk is not None:
@@ -30,10 +41,10 @@ if gerber_zip.exists():
         _drop_app=object.__new__(diptrace_print.PCBPrintApp)
         _drop_app.root=_DropRoot()
         _dropped=[]
-        _drop_app.load_file=lambda value:_dropped.append(value)
+        _drop_app._handle_open_paths=lambda value:_dropped.append(value)
         _drop_data=str(gerber_zip)
         assert _drop_app._on_drop_files(type("E",(),{"data":_drop_data})())==diptrace_print.DND_COPY
-        assert _dropped[-1]==str(gerber_zip)
+        assert _dropped[-1]==[str(gerber_zip)]
         with tempfile.TemporaryDirectory() as _drop_tmp:
             _drop_dir=Path(_drop_tmp)/"project with spaces"
             _drop_dir.mkdir()
@@ -118,8 +129,10 @@ if gerber_zip.exists():
     assert abs(_scroll_probe.pan_x-300.0)<1e-6 and abs(_scroll_probe.pan_y+225.0)<1e-6
     class _ScrollBarProbe:
         def __init__(self): self.visible=False; self.range=(0.0,1.0)
-        def grid(self): self.visible=True
-        def grid_remove(self): self.visible=False
+        def place(self,**kwargs): self.visible=True
+        def place_forget(self): self.visible=False
+        def winfo_reqwidth(self): return 15
+        def winfo_reqheight(self): return 15
         def set(self,a,b): self.range=(float(a),float(b))
     _scroll_probe.preview_hscroll=_ScrollBarProbe()
     _scroll_probe.preview_vscroll=_ScrollBarProbe()
@@ -214,6 +227,11 @@ if gerber_zip.exists():
     # The PDF content contains a stroked closing path for the frame; it does not fill it.
     assert b"h\nS" in pdf_bytes
     assert tmp_pdf.stat().st_size > 1000
+    # Standalone mirroring changes one film's geometry without generating a pair.
+    _mirror_point=diptrace_print.transform_xy(3.0,4.0,gdoc,"gerber:copper_top",
+        {"gerber:copper_top":diptrace_print.LayerTransform(mirror_x=True)},
+        mirror_bottom=False)
+    assert abs(_mirror_point[0]-(gdoc.board_bounds[0]+gdoc.board_bounds[2]-3.0))<1e-9 and _mirror_point[1]==4.0
     tmp_pdf.unlink(missing_ok=True)
 
     # Multiple FileFunction layers are placed side-by-side on one physical sheet.
@@ -232,6 +250,10 @@ if gerber_zip.exists():
         paper="A4", landscape=False, fit=False, mirror_alt=False,
         mirror_bottom=True, transforms=multi_transforms,
         layout_bounds_override=multi_bounds)
+    two_page_pdf=_td/"two_pages.pdf"
+    diptrace_print.combine_vector_pdfs([multi_pdf,multi_pdf],two_page_pdf)
+    _two_page_bytes=two_page_pdf.read_bytes()
+    assert b"/Count 2" in _two_page_bytes and _two_page_bytes.count(b"/Type /Page ")==2
     multi_bytes = multi_pdf.read_bytes()
     assert abs(multi_scale - 1.0) < 1e-9
     assert multi_bytes.count(b" m\n") >= 5
@@ -381,10 +403,159 @@ class _TestVar:
     def get(self): return self.value
     def set(self, value): self.value=value
 
+# Regression: paste-template sanitizes a label with re and enables the copied
+# template for printing independently of the whole-sheet inclusion switch.
+assert hasattr(diptrace_print,"re")
+_paste_app=object.__new__(diptrace_print.PCBPrintApp)
+_paste_primitive=diptrace_print.Primitive("template:source","line",[(10.0,20.0),(30.0,40.0)],width=1.0)
+_paste_circle=diptrace_print.Primitive("template:source","circle",[(15.0,25.0),(1.25,0.0)],width=0.2,fill=True,hole_d=0.5)
+_paste_app.doc=SimpleNamespace(source_format="Virtual sheet",board_bounds=(0.0,0.0,100.0,100.0),
+    primitives=[],layer_labels={},layer_counts={},default_on=set())
+_paste_app._template_clipboard={"label":"Mask template!","bounds":(10.0,20.0,30.0,40.0),
+    "primitives":[_paste_primitive,_paste_circle],"transform":diptrace_print.LayerTransform(),
+    "mirrored":False,"print":True}
+_paste_app.vars={}; _paste_app.print_vars={}; _paste_app.layer_mirror_vars={}
+_paste_app.layer_transforms={}; _paste_app.mirrored_layers=set()
+_paste_app.sheet_print_var=_TestVar(True)
+_paste_app._selected=lambda:{k for k,v in _paste_app.vars.items() if v.get()}
+_paste_app._print_selected=lambda:diptrace_print.PCBPrintApp._print_selected(_paste_app)
+def _paste_rebuild_layers():
+    keys=list(_paste_app.doc.layer_labels)
+    _paste_app.vars={k:_TestVar(True) for k in keys}
+    _paste_app.print_vars={k:_TestVar(True) for k in keys}
+    _paste_app.layer_mirror_vars={k:_TestVar(False) for k in keys}
+    _paste_app._layer_display_to_key={_paste_app.doc.layer_labels[k]:k for k in keys}
+_paste_app._rebuild_layers=_paste_rebuild_layers
+_paste_app.active_layer_var=_TestVar("")
+_paste_app.status_var=_TestVar("")
+_paste_app.active_mirror_copy_var=_TestVar(False)
+_paste_app.move_x_var=_TestVar(""); _paste_app.move_y_var=_TestVar(""); _paste_app.angle_var=_TestVar("")
+_paste_app._tile_signature=None; _paste_app._tile_geometry_signature=None
+_paste_app.redraw=lambda:None
+assert diptrace_print.PCBPrintApp.paste_template(_paste_app) is True
+_pasted_key="template:Mask_template"
+assert _pasted_key in _paste_app.doc.layer_labels
+assert _paste_app._print_selected()=={_pasted_key}
+_paste_app.sheet_print_var.set(False)
+assert _paste_app._print_selected()==set()
+_paste_app.sheet_print_var.set(True)
+assert _paste_app._print_selected()=={_pasted_key}
+assert all(abs(a-b)<1e-9 for a,b in zip(_paste_app.doc.board_bounds,(0.0,0.0,100.0,100.0)))
+_pasted_geometry=_paste_app.doc.primitives[0].pts
+assert all(abs(a-b)<1e-9 for a,b in zip(
+    (( _pasted_geometry[0][0]+_pasted_geometry[1][0])/2,
+     ( _pasted_geometry[0][1]+_pasted_geometry[1][1])/2),(50.0,50.0)))
+# Circle center translates by (+30,+20), radius and hole remain unchanged.
+_circle_copy=_paste_app.doc.primitives[1]
+assert _circle_copy.pts==[(45.0,45.0),(1.25,0.0)], _circle_copy.pts
+assert _circle_copy.hole_d==0.5 and _circle_copy.bounds==(43.65,43.65,46.35,46.35)
+assert _paste_circle.pts==[(15.0,25.0),(1.25,0.0)]  # source is not mutated
+_pasted_bounds=diptrace_print.layer_board_bounds(_paste_app.doc,_pasted_key)
+assert all(abs(a-b)<1e-9 for a,b in zip(_pasted_bounds,(40.0,40.0,60.0,60.0)))
+
+# A virtual sheet's physical A4 bounds are not the footprint of each pasted
+# template. All layout/transform/annotation geometry must use the template
+# footprint while the exported page remains physical A4.
+_virtual_layer="template:single"
+_virtual_doc=diptrace_print.BoardDoc(
+    "virtual","mm",(0.0,0.0,210.0,297.0),[
+        diptrace_print.Primitive(_virtual_layer,"line",[(90.0,140.0),(110.0,140.0)],width=0.3),
+        diptrace_print.Primitive(_virtual_layer,"line",[(110.0,140.0),(110.0,156.0)],width=0.3),
+    ],{_virtual_layer:"Single copied template"},{_virtual_layer:2},[],"Virtual sheet",
+    {_virtual_layer},{_virtual_layer:(90.0,140.0,110.0,156.0)})
+assert diptrace_print.layer_board_bounds(_virtual_doc,_virtual_layer)==(90.0,140.0,110.0,156.0)
+assert diptrace_print.compute_layout_bounds(_virtual_doc,{_virtual_layer})==(90.0,140.0,110.0,156.0)
+# Per-template reflection/rotation pivots must use the local footprint, not A4.
+_transform=diptrace_print.LayerTransform(angle_deg=180.0)
+_rotated=diptrace_print.transform_xy(90.0,140.0,_virtual_doc,_virtual_layer,
+    {_virtual_layer:_transform},mirror_bottom=False)
+assert all(abs(a-b)<1e-9 for a,b in zip(_rotated,(110.0,156.0)))
+_affine=diptrace_print._make_preview_transform(_virtual_doc,_virtual_layer,_transform,False,False)
+assert all(abs(a-b)<1e-9 for a,b in zip(_affine(90.0,140.0),_rotated))
+_negative_layout=diptrace_print.compute_layout_bounds(_virtual_doc,{_virtual_layer},negative_mask=True)
+assert _negative_layout[2]-_negative_layout[0]==20.0
+assert _negative_layout[3]-_negative_layout[1]==16.0
+_virtual_layout=diptrace_print.compute_layout_bounds(
+    _virtual_doc,{_virtual_layer},frame_enabled=True,frame_width=0.25,
+    crosses_enabled=True,cross_size=2.5,cross_offset=2.0,frame_offset=1.0)
+assert _virtual_layout[2]-_virtual_layout[0]<40.0
+assert _virtual_layout[3]-_virtual_layout[1]<40.0
+_paper_layout=diptrace_print.grid_geometry(
+    _virtual_doc,1,1,5.0,5.0,"A4",False,False,_virtual_layout)
+assert _paper_layout[0:2]==(210.0,297.0)
+_vector_dir=Path(tempfile.mkdtemp())
+_virtual_pdf=_vector_dir/"single-template.pdf"
+diptrace_print.write_pdf(_virtual_doc,str(_virtual_pdf),{_virtual_layer},
+    cols=1,rows=1,gap=5.0,margin=5.0,paper="A4",landscape=False,fit=False,
+    transforms={},mirror_bottom=True,negative_mask=False,frame_enabled=True,
+    frame_width=0.25,frame_offset=1.0,crosses_enabled=True,cross_size=2.5,
+    cross_offset=2.0,cross_width=0.1,layout_bounds_override=_virtual_layout,
+    mirror_pair_enabled=False)
+_pdf_data=_virtual_pdf.read_bytes()
+assert b"/MediaBox [0 0 595.2756 841.8898]" in _pdf_data
+_pdf_stream=_pdf_data.split(b"stream\n",1)[1].split(b"\nendstream",1)[0]
+assert _pdf_stream.count(b" m\n")==11, _pdf_stream.count(b" m\n")
+_virtual_svg=_vector_dir/"single-template.svg"
+diptrace_print.write_svg(_virtual_doc,str(_virtual_svg),{_virtual_layer},
+    transforms={},frame_enabled=True,frame_width=0.25,frame_offset=1.0,
+    crosses_enabled=True,cross_size=2.5,cross_offset=2.0,cross_width=0.1,
+    layout_bounds_override=_virtual_layout,mirror_pair_enabled=False)
+_svg_data=_virtual_svg.read_text(encoding="utf-8")
+assert _svg_data.count("<path ")==11
+
+# Partial saved UI preferences must not carry the previous sheet's negative
+# film mode into a freshly initialized sheet.
+_defaults_path=Path(tempfile.mkdtemp())/"settings.json"
+_defaults_path.write_text(json.dumps({"defaults":{"raster_quality":"4×"}}),encoding="utf-8")
+_defaults_probe=object.__new__(diptrace_print.PCBPrintApp)
+_defaults_state={"negative":True,"paper":"A3"}
+_defaults_probe._factory_app_defaults=lambda:{"negative":False,"paper":"A4","frame":True}
+_defaults_probe._apply_app_defaults=lambda data,redraw=True:_defaults_state.update(data)
+_defaults_probe._settings_store_path=lambda:_defaults_path
+assert diptrace_print.PCBPrintApp._load_app_defaults(_defaults_probe,redraw=False) is True
+assert _defaults_state["negative"] is False and _defaults_state["paper"]=="A4"
+assert _defaults_state["raster_quality"]=="4×"
+_virtual_probe=object.__new__(diptrace_print.PCBPrintApp)
+_virtual_probe.doc=SimpleNamespace(source_format="Virtual sheet")
+_virtual_probe._board_settings_loaded=False
+_virtual_probe.negative_var=_TestVar(True); _virtual_probe.mirror_pair_var=_TestVar(True)
+_virtual_probe.cols_var=_TestVar("2"); _virtual_probe.rows_var=_TestVar("4")
+diptrace_print.PCBPrintApp._apply_virtual_sheet_defaults(_virtual_probe)
+assert _virtual_probe.negative_var.get() is False and _virtual_probe.mirror_pair_var.get() is False
+assert _virtual_probe.cols_var.get()=="1" and _virtual_probe.rows_var.get()=="1"
+_virtual_probe._board_settings_loaded=True
+_virtual_probe.negative_var.set(True); _virtual_probe.mirror_pair_var.set(True)
+_virtual_probe.cols_var.set("3"); _virtual_probe.rows_var.set("2")
+diptrace_print.PCBPrintApp._apply_virtual_sheet_defaults(_virtual_probe)
+assert _virtual_probe.negative_var.get() is True and _virtual_probe.mirror_pair_var.get() is True
+assert _virtual_probe.cols_var.get()=="3" and _virtual_probe.rows_var.get()=="2"
+
+# A virtual sheet's physical bounds follow paper/orientation changes, but an
+# imported Gerber board keeps its real board bounds when the output paper changes.
+_paper_probe=object.__new__(diptrace_print.PCBPrintApp)
+_paper_probe.doc=diptrace_print.BoardDoc("virtual","mm",(0.0,0.0,210.0,297.0),
+    [],{}, {},[] ,"Virtual sheet",set())
+_paper_probe.paper_var=_TestVar("A3"); _paper_probe.orient_var=_TestVar("Landscape")
+_paper_probe.info_var=_TestVar("")
+assert diptrace_print.PCBPrintApp._sync_virtual_sheet_paper_bounds(_paper_probe) is True
+assert _paper_probe.doc.board_bounds==(0.0,0.0,420.0,297.0)
+assert "420.000 × 297.000 mm" in _paper_probe.info_var.get()
+assert diptrace_print.PCBPrintApp._sync_virtual_sheet_paper_bounds(_paper_probe) is False
+_paper_probe.doc.source_format="Gerber RS-274X / X2 and Excellon"
+_paper_probe.doc.board_bounds=(0.0,0.0,32.0,28.0)
+_paper_probe.paper_var.set("A4"); _paper_probe.orient_var.set("Portrait")
+assert diptrace_print.PCBPrintApp._sync_virtual_sheet_paper_bounds(_paper_probe) is False
+assert _paper_probe.doc.board_bounds==(0.0,0.0,32.0,28.0)
+_paste_delta=diptrace_print._clamp_paste_offset((0,0,54,83),(0,0,210,297),-200,200,5)
+assert abs(_paste_delta[0]+73.0)<1e-9 and abs(_paste_delta[1]-102.0)<1e-9
+
 _settings_app = object.__new__(diptrace_print.PCBPrintApp)
 _settings_app.doc = SimpleNamespace(layer_labels={"gerber:copper_top":"Copper — Top"})
 _settings_app.settings_key = "fixture-board-path"
 _settings_app.vars = {"gerber:copper_top":_TestVar(True)}
+_settings_app.print_vars = {"gerber:copper_top":_TestVar(True)}
+_settings_app.layer_mirror_vars = {"gerber:copper_top":_TestVar(False)}
+_settings_app.mirrored_layers=set()
 _settings_app._layer_display_to_key = {"Copper — Top":"gerber:copper_top"}
 _settings_app.active_layer_var = _TestVar("Copper — Top")
 _settings_app.printer_names = ["Test Printer"]
@@ -411,14 +582,15 @@ for _name,_value in {
     "crosses_var":True, "cross_size_var":"3", "cross_offset_var":"2.5",
     "cross_width_var":"0.1", "sync_pair_var":True, "drag_group_var":False,
     "grid_visible_var":False, "grid_spacing_var":"5", "grid_snap_var":False,
-    "show_layer_tooltip_var":True, "show_zoom_controls_var":True, "raster_preview_var":True,
+    "show_layer_tooltip_var":True, "show_zoom_controls_var":True,
+    "raster_quality_var":"3×", "sheet_print_var":True,
     "move_x_var":"", "move_y_var":"", "angle_var":"",
 }.items(): setattr(_settings_app,_name,_TestVar(_value))
 _settings_path=Path(tempfile.mkdtemp())/"PCB_Print"/"settings.json"
 _settings_app._settings_store_path=lambda:_settings_path
 assert _settings_app.save_board_settings(silent=True)
 _saved=json.loads(_settings_path.read_text(encoding="utf-8"))
-assert _saved["boards"]["fixture-board-path"]["schema_version"]==5
+assert _saved["boards"]["fixture-board-path"]["schema_version"]==7
 assert _saved["boards"]["fixture-board-path"]["tile_offsets"]["gerber:copper_top::0"]==[-12.0,0.0]
 assert _saved["boards"]["fixture-board-path"]["paper"]=="A3"
 assert _saved["boards"]["fixture-board-path"]["printer_name"]=="Test Printer"
@@ -446,19 +618,35 @@ assert _settings_app.sync_pair_var.get() is False  # independent Top/Bottom by d
 # App-wide defaults are stored beside board profiles; tooltip preference persists immediately.
 _settings_app.paper_var.set("A5")
 _settings_app.show_layer_tooltip_var.set(False)
+_settings_app.raster_quality_var.set("4×")
 _settings_app._layer_tooltip_setting_changed()
 _ui_defaults=json.loads(_settings_path.read_text(encoding="utf-8"))["defaults"]
-assert _ui_defaults["show_layer_tooltip"] is False and _ui_defaults["raster_preview"] is True
+assert _ui_defaults["show_layer_tooltip"] is False
+assert _ui_defaults["raster_quality"]=="4×"
 assert _settings_app._save_app_defaults()
 _settings_app.paper_var.set("A4")
 _settings_app.show_layer_tooltip_var.set(True)
 _settings_app.show_zoom_controls_var.set(False)
-_settings_app.raster_preview_var.set(False)
+_settings_app.raster_quality_var.set("2×")
 assert _settings_app._load_app_defaults()
 assert _settings_app.paper_var.get()=="A5"
 assert _settings_app.show_layer_tooltip_var.get() is False
+assert _settings_app.raster_quality_var.get()=="4×"
+assert _settings_app._raster_scene_scale==4.0
+assert diptrace_print.PCBPrintApp._raster_quality_multiplier("2×")==2.0
+assert diptrace_print.PCBPrintApp._raster_quality_multiplier("1×")==1.0
+assert diptrace_print.PCBPrintApp._raster_quality_multiplier("8×")==8.0
+assert diptrace_print.PCBPrintApp._raster_quality_multiplier("8x")==8.0
+assert diptrace_print.PCBPrintApp._raster_quality_multiplier("9×")==3.0
+for _quality in ("1×", "8×"):
+    _settings_app.raster_quality_var.set(_quality)
+    _settings_app._ui_preferences_changed()
+    assert json.loads(_settings_path.read_text(encoding="utf-8"))["defaults"]["raster_quality"]==_quality
+    _settings_app.raster_quality_var.set("3×")
+    assert _settings_app._load_app_defaults(redraw=False)
+    assert _settings_app.raster_quality_var.get()==_quality
+    assert _settings_app._raster_scene_scale==float(_quality[:-1])
 assert _settings_app.show_zoom_controls_var.get() is True
-assert _settings_app.raster_preview_var.get() is True
 assert "defaults" in json.loads(_settings_path.read_text(encoding="utf-8"))
 from unittest.mock import patch as _patch
 with _patch.object(diptrace_print,"messagebox",SimpleNamespace(askyesno=lambda *_:True)):
@@ -477,6 +665,7 @@ _drag_app.active_layer_var=_TestVar("Copper — Top")
 _drag_app.layer_transforms={"gerber:copper_top":diptrace_print.LayerTransform()}
 _drag_app.mirror_transforms={}
 _drag_app.active_mirror_copy_var=_TestVar(False)
+_drag_app.move_x_var=_TestVar(""); _drag_app.move_y_var=_TestVar(""); _drag_app.angle_var=_TestVar("")
 _drag_app.drag_group_var=_TestVar(False)
 _drag_app.sync_pair_var=_TestVar(False)
 _drag_app.preview_scale_mm=2.0
@@ -492,7 +681,7 @@ _drag_app._preview_hit_regions=[
     ([(180,80),(260,80),(260,160),(180,160)],"gerber:copper_top",True),
     ([(70,70),(170,70),(170,170),(70,170)],"gerber:copper_top",False),  # frame grip region
 ]
-_drag_app._active_layer_changed=lambda:None
+_drag_app._active_layer_changed=lambda **_kw:None
 _drag_redraws=[0]; _canvas_moves=[]
 _drag_app.redraw=lambda:_drag_redraws.__setitem__(0,_drag_redraws[0]+1)
 _drag_app.canvas=SimpleNamespace(find_withtag=lambda _tag:(1,),
@@ -507,8 +696,9 @@ _drag_app._drag_motion(SimpleNamespace(x=110,y=90))
 _drag_app._drag_end(SimpleNamespace(x=110,y=90))
 _dragged=_drag_app.layer_transforms["gerber:copper_top"]
 assert abs(_dragged.dx-5.0)<1e-9 and abs(_dragged.dy-5.0)<1e-9
-assert _drag_redraws[0]==0 and _canvas_moves  # motion reuses canvas vectors, no full redraw
+assert _drag_redraws[0]==2 and _canvas_moves  # one settled fallback redraw per gesture rebuilds the raster cache
 _drag_app.grid_visible_var.set(True); _drag_app.grid_snap_var.set(True)
+_drag_app._preview_hit_regions=[([(80,80),(160,80),(160,160),(80,160)],"gerber:copper_top",False)]
 _drag_app.grid_spacing_var=_TestVar("10")
 _drag_app._view_geometry={"page_x":0.0,"page_y":0.0,"pxmm":2.0,"ph":300.0,"pw":210.0}
 _before_snap=_drag_app.layer_transforms["gerber:copper_top"].dx
@@ -517,6 +707,10 @@ _drag_app._drag_motion(SimpleNamespace(x=130,y=100))
 _drag_app._drag_end(SimpleNamespace(x=130,y=100))
 assert abs(_drag_app.layer_transforms["gerber:copper_top"].dx-(_before_snap+20.0))<1e-9
 _drag_app.layer_transforms["gerber:copper_top"]=_dragged
+_drag_app._preview_hit_regions=[
+    ([(80,80),(160,80),(160,160),(80,160)],"gerber:copper_top",False),
+    ([(180,80),(260,80),(260,160),(180,160)],"gerber:copper_top",True),
+]
 _drag_app.grid_visible_var.set(False); _drag_app.grid_snap_var.set(False)
 _drag_app._drag_start(SimpleNamespace(x=300,y=200,state=0))
 assert _drag_app._drag_state is None  # outside board/frame is not a grab target
@@ -531,6 +725,11 @@ _drag_app._drag_motion(SimpleNamespace(x=240,y=100))
 _drag_app._drag_end(SimpleNamespace(x=240,y=100))
 assert abs(_drag_app.layer_transforms["gerber:copper_top"].angle_deg-20.0)<1e-9
 assert abs(_drag_app.mirror_transforms["gerber:copper_top"].angle_deg-0.0)<1e-9
+_drag_app._preview_hit_regions=[
+    ([(80,80),(160,80),(160,160),(80,160)],"gerber:copper_top",False),
+    ([(180,80),(260,80),(260,160),(180,160)],"gerber:copper_top",True),
+    ([(70,70),(170,70),(170,170),(70,170)],"gerber:copper_top",False),
+]
 assert _drag_app._hit_test_preview_layer(100,120)==("gerber:copper_top",False)  # blank board interior
 assert _drag_app._hit_test_preview_layer(75,120)==("gerber:copper_top",False)  # frame region
 assert _drag_app._hit_test_preview_layer(300,200) is None  # outside board/frame
@@ -551,8 +750,9 @@ assert _pair_effective[("gerber:copper_top",True)].angle_deg==90.0
 assert _pair_effective[("gerber:copper_top",False)].dx!=_pair_effective[("gerber:copper_top",True)].dx
 print("Independent original/mirror dragging, frame grab, and rotations OK")
 
-# Temporary raster proxy can reproduce basic Canvas geometry with transparency and tags.
+# Raster cache reproduces basic Canvas geometry with transparency and tags.
 if diptrace_print.Image is not None:
+    from PIL import Image as _PILImage
     class _RasterCanvasProbe:
         def find_all(self): return (1,2,3,4)
         def winfo_width(self): return 24
@@ -581,6 +781,88 @@ if diptrace_print.Image is not None:
     _layer_image=_raster_app._snapshot_canvas(include_instances=("instance::k::0",))
     assert _layer_image.getpixel((14,7))[2]>200
     assert _layer_image.getpixel((6,6))[3]==0
+
+    # Once the idle snapshot is ready, it uses the selected 3× source scale
+    # and replaces the Canvas vector scene with one viewport-sized raster.
+    class _InstallCanvasProbe(_RasterCanvasProbe):
+        def __init__(self): self.hidden=False; self.created=[]
+        def itemconfigure(self,item,*args,**kwargs):
+            if kwargs:
+                if kwargs.get("state")=="hidden": self.hidden=True
+                return {}
+            return super().itemconfigure(item)
+        def create_image(self,*args,**kwargs):
+            self.created.append((args,kwargs)); return 90
+        def delete(self,*_args): pass
+    _permanent=object.__new__(diptrace_print.PCBPrintApp)
+    _permanent.canvas=_InstallCanvasProbe()
+    _permanent.root=SimpleNamespace(after=lambda _delay,callback:callback(),after_cancel=lambda *_:None)
+    _permanent.doc=object(); _permanent._raster_mode=None
+    _permanent.zoom=1.0; _permanent.pan_x=0.0; _permanent.pan_y=0.0
+    _permanent._raster_scene_scale=3.0; _permanent._raster_cache_after=None
+    _permanent._raster_cache_state=None; _permanent._raster_vector_items=[]
+    _permanent._raster_photo_refs=[]; _permanent._raster_item_ids=[]
+    _permanent._raster_instance_cache={}; _permanent._raster_instance_bounds={}
+    _original_photo=diptrace_print.ImageTk.PhotoImage
+    try:
+        diptrace_print.ImageTk.PhotoImage=lambda image,master:image
+        _permanent._cache_raster_scene()
+    finally:
+        diptrace_print.ImageTk.PhotoImage=_original_photo
+    assert _permanent._raster_mode=="scene" and _permanent.canvas.hidden
+    assert _permanent._raster_scene_cache.size==(72,60)
+    assert _permanent._raster_rendered_image.size==(24,20)
+
+    # If a stale Tk callback runs after its preview item was removed, rebuild
+    # the missing raster item instead of indexing an empty item-id list.
+    _permanent._raster_item_ids=[]
+    _permanent._raster_photo_refs=[]
+    _permanent._raster_rendered_transform=None
+    _original_photo=diptrace_print.ImageTk.PhotoImage
+    try:
+        diptrace_print.ImageTk.PhotoImage=lambda image,master:image
+        assert _permanent._render_raster_scene(0.5,0.0,0.0)
+    finally:
+        diptrace_print.ImageTk.PhotoImage=_original_photo
+    assert _permanent._raster_item_ids and _permanent._raster_mode=="scene"
+    print("Raster scene recovers safely when a stale callback finds no Canvas image item")
+
+    # Moving a cached raster layer updates the full-resolution bitmap cache,
+    # then returns to a single permanent scene image without exposing vectors.
+    _commit=object.__new__(diptrace_print.PCBPrintApp)
+    _commit._raster_mode="layers"; _commit._raster_scene_scale=2.0
+    _commit._raster_static_cache=_PILImage.new("RGBA",(24,20),(255,255,255,255))
+    _commit._raster_instance_order=["instance::k::0"]
+    _commit._raster_instance_cache={"instance::k::0":_PILImage.new("RGBA",(24,20),(0,0,0,0))}
+    _commit._raster_instance_bounds={"instance::k::0":None}
+    _commit._raster_scene_cache=_commit._raster_static_cache.copy()
+    _commit._raster_scene_cache_size=(24,20); _commit._raster_scene_view_size=(12,10)
+    _commit._raster_scene_transform=(0.5,0.0,0.0)
+    _commit._raster_base_image=_PILImage.new("RGBA",(12,10),(255,255,255,255))
+    _layer_img=_PILImage.new("RGBA",(3,3),(0,0,0,0)); _layer_img.putpixel((1,1),(255,0,0,255))
+    _canonical_layer=_PILImage.new("RGBA",(6,6),(0,0,0,0)); _canonical_layer.putpixel((2,2),(255,0,0,255))
+    _commit._raster_layer_items={"instance::k::0":{"item":7,"source":_layer_img,
+        "canonical_source":_canonical_layer,"canonical_origin":(0,0),
+        "base_transform":diptrace_print.LayerTransform(),
+        "current_image":_layer_img,"view_transform":(0.5,0.0,0.0),"center":(5,5)}}
+    _commit.layer_transforms={"k":diptrace_print.LayerTransform(dx=2.0,dy=-3.0)}
+    _commit.mirror_transforms={}; _commit.preview_scale_mm=1.0
+    _commit.canvas=SimpleNamespace(coords=lambda _item:(4,3),delete=lambda *_:None,
+        find_all=lambda:[],create_image=lambda *_a,**_k:99,itemconfigure=lambda *_a,**_k:None)
+    _commit.root=SimpleNamespace(after_cancel=lambda *_:None); _commit._raster_frame_after=None
+    _commit._raster_pending_resample=None; _commit._raster_pending_layer_moves={}
+    _commit._raster_pending_rotation=None
+    _commit._raster_photo_refs=[]; _commit._raster_item_ids=[]; _commit._raster_vector_items=[]
+    _commit._raster_scene_image=None; _commit._raster_rendered_image=None
+    _original_photo=diptrace_print.ImageTk.PhotoImage
+    try:
+        diptrace_print.ImageTk.PhotoImage=lambda image,master:image
+        assert _commit._commit_raster_layers()
+    finally:
+        diptrace_print.ImageTk.PhotoImage=_original_photo
+    assert _commit._raster_mode=="scene"
+    assert _commit._raster_scene_cache.getpixel((6,8))[0]>200
+    assert _commit._raster_instance_cache["instance::k::0"].getbbox() is not None
 
     # Raster layer rotation is centered on the board anchor and uses a cropped image.
     from PIL import Image as _PILImage
@@ -616,7 +898,7 @@ _zoom_probe._schedule_vector_restore=lambda *_a:None
 _zoom_probe._zoom_at(2.0,300.0,250.0)
 assert _zoom_probe._view_geometry["page_x"]+50*_zoom_probe._view_geometry["pxmm"]==300.0
 assert _zoom_probe._view_geometry["page_y"]+(100-50)*_zoom_probe._view_geometry["pxmm"]==250.0
-print("Temporary raster renderer, zoom anchor, and layer rotation OK")
+print("Raster renderer, zoom anchor, and layer rotation OK")
 
 # Raster frames are coalesced to one scheduled update at the 30-ish FPS target.
 _frame_probe=object.__new__(diptrace_print.PCBPrintApp)
@@ -667,9 +949,15 @@ _ruler._view_geometry={"page_x":0.0,"page_y":0.0,"pxmm":2.0,"ph":100.0,"pw":100.
 _ruler._measurements=[]
 _ruler._measure_state=None
 _ruler.status_var=_TestVar("")
-_ruler.canvas=SimpleNamespace(delete=lambda *_:None,create_line=lambda *_,**__:None,
-    create_oval=lambda *_,**__:None,create_text=lambda *_,**__:None,
+_raster_measurement_items=[]
+_ruler.canvas=SimpleNamespace(delete=lambda *_:None,winfo_width=lambda:240,winfo_height=lambda:180,
+    create_image=lambda *args,**kwargs:_raster_measurement_items.append((args,kwargs)) or 7,
+    create_line=lambda *_,**__:(_ for _ in ()).throw(AssertionError("measurement rendered as vector")),
+    create_oval=lambda *_,**__:(_ for _ in ()).throw(AssertionError("measurement rendered as vector")),
+    create_text=lambda *_,**__:(_ for _ in ()).throw(AssertionError("measurement rendered as vector")),
     tag_raise=lambda *_:None,configure=lambda **_:None)
+_diptrace_image_tk=diptrace_print.ImageTk
+diptrace_print.ImageTk=SimpleNamespace(PhotoImage=lambda *_args,**_kwargs:object())
 _ruler._measure_drag_start(SimpleNamespace(x=20,y=160))
 _ruler._measure_drag_motion(SimpleNamespace(x=60,y=120))
 assert not _ruler._measurements and _ruler._measure_state is not None
@@ -677,7 +965,9 @@ assert _ruler._measure_drag_end(SimpleNamespace(x=60,y=120))
 assert len(_ruler._measurements)==1
 assert abs(math.dist(*_ruler._measurements[0])-math.sqrt(800))<1e-9
 assert "28.284 mm" in _ruler.status_var.get()
-print("Drag-to-measure ruler and millimeter readout OK")
+assert _raster_measurement_items and all(item[1]["tags"]==("raster_measurement",) for item in _raster_measurement_items)
+diptrace_print.ImageTk=_diptrace_image_tk
+print("Drag-to-measure ruler, raster-only overlay, and millimeter readout OK")
 
 # Windows GDI print backend is importable without loading optional Win32 extensions on non-Windows.
 import windows_print
@@ -773,9 +1063,11 @@ if 'gdoc' in globals() and __import__('os').name!='nt':
     from types import SimpleNamespace as NS
     _linux_app=object.__new__(diptrace_print.PCBPrintApp)
     _linux_app.doc=gdoc
+    _linux_app._printing_sheet_batch=True
     _linux_app.printer_var=_TestVar('Test CUPS Queue')
     _linux_app.status_var=_TestVar('')
     _linux_app._output_selected=lambda:{'gerber:copper_top'}
+    _linux_app._print_selected=lambda:{'gerber:copper_top'}
     _linux_app._settings=lambda:(1,1,5.0,5.0,'A4',False,False)
     _linux_app._photo_settings=lambda:(0.25,1.0,2.5,2.0,0.1)
     _linux_app._prepare_tile_layout=lambda *_args:setattr(_linux_app,'_layout_bounds',None)
@@ -808,7 +1100,7 @@ if 'gdoc' in globals() and __import__('os').name!='nt':
          _patch.object(diptrace_print.subprocess,'run',_fake_lp_run), \
          _patch.object(shutil,'which',lambda name:'/usr/bin/lp' if name in ('lp','lpr') else None):
         _linux_app.print_sheet()
-    assert _linux_commands and 'temporary PDF' in _confirm_text[0]
+    assert _linux_commands
     assert 'submitted to print queue' in _linux_app.status_var.get()
     assert not Path(_linux_commands[0][-1]).exists()  # temporary print artifact was cleaned
     with _patch.object(diptrace_print,'messagebox',_fake_messagebox), \

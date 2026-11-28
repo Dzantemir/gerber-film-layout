@@ -1,119 +1,116 @@
 # Gerber Film Layout
 
-**Gerber Film Layout (PCB Print)** is a Windows/Linux desktop utility for arranging Gerber and Excellon PCB photomasks, preparing photoresist negatives, and printing film at true 1:1 scale.
+**Gerber Film Layout** is a Windows and Linux desktop application for arranging Gerber and Excellon layers on virtual sheets and preparing PCB photomasks for 1:1 printing.
 
-Suggested GitHub repository: **`gerber-film-layout`**. Repository description and topics are listed in [`GITHUB_METADATA.md`](GITHUB_METADATA.md).
+Current version: **1.4.59**. See [CHANGELOG.md](CHANGELOG.md) for the release history.
 
+## What it does
 
-<img width="954" height="771" alt="image" src="https://github.com/user-attachments/assets/9168027d-1815-4f47-a7b5-9e6d76527551" />
+- Opens Gerber RS-274X/X2 and Excellon files, Gerber ZIP archives, and folders. Layers are identified from file attributes or common filenames. DipTrace `.dipxml` files are not supported; export Gerber and Excellon from your PCB editor instead.
+- Arranges films on multiple virtual-sheet tabs. Use **+** to add a sheet, **×** to close one, and copy/cut/paste to move templates between sheets. Closing a populated sheet requires confirmation; closed virtual-sheet contents cannot be restored.
+- Moves and rotates each template and its mirrored copy independently. Left-drag moves a film; **Shift + horizontal drag** rotates it. Precise X/Y and angle controls, optional snapping, frames, registration marks, negatives, and repeated rows and columns are available.
+- Exports vector PDF and SVG, or prints enabled sheets. GUI SVG uses the selected paper size and template arrangement; PDF can contain multiple sheets. The preview grid and ruler are not printed.
+- Uses a raster cache for interactive preview when Pillow is available. Zooming, fitting the view, and clicking a different film normally reuse the cache; the blue selection outline and label are separate overlays. Quality choices range from 1× to 8×, with 3× as the default. Quality affects the preview, not vector export or printing.
 
+## Accuracy and limitations
 
-## Features
+**Check the artwork before making a film.** The importer does not implement every Gerber feature, and it may not detect every unsupported command. For example, G74 single-quadrant arcs and some aperture transformations or macros may be inaccurate or skipped. Compare the result with the original CAD data and a trusted Gerber viewer. No warnings does not guarantee exact geometry.
 
-- Opens conventional RS-274X (including files without X2 attributes), Gerber X2, Gerber ZIP sets, and Excellon drill files. Drag a ZIP, one or more Gerber/Excellon files, or a folder containing them into the window to open them. Layer types are read from file attributes when present or inferred from common filenames/extensions. DipTrace `.dipxml` is intentionally unsupported; export Gerber and Excellon from your CAD application instead.
-- Places selected layers in a compact sheet-centered grid; newly enabled layers occupy nearby free slots instead of appearing far outside the visible area. The active film is outlined in blue on the sheet. Hover over a film to see its layer name and whether it is the mirrored copy; disable this hint with **App → Application defaults → Show layer-name tooltip** (the choice is saved automatically).
-- Lets you move and rotate the original and mirrored copy independently on the sheet. Left-drag moves; **Shift + horizontal drag** rotates. Click the frame to grab a film when the frame is enabled.
-- Includes quick 90° left/right rotation buttons and precise X/Y/angle fields.
-- Supports negative films, outline-only frames, and registration marks.
-- Exports vector PDF and SVG. Printing remains 1:1; it does not silently shrink an oversized layout.
-- Uses direct Windows GDI printing with optional `pywin32`; on Linux it sends a temporary PDF through CUPS `lp` or `lpr` with `print-scaling=none` to avoid automatic fit-to-page scaling. Hardware margins may still clip page edges.
-- Saves per-board profiles and reusable application defaults.
-- Optional virtual-sheet grid with configurable spacing and grid snapping while dragging; use **View → Ruler mode** to measure by click-drag-release, see length and ΔX/ΔY, and keep multiple marks. **View → Clear measurements** removes them. Grid/ruler overlays are not printed, but snapping changes actual film placement.
-- File actions (open, export, print, printer settings, and save settings) are grouped in the **File** menu. Shortcuts include Ctrl+O, Ctrl+E, Ctrl+P, Ctrl+S, Ctrl+0 (fit view), Ctrl+R (ruler), and Ctrl+Shift+R (clear measurements); see **Help → Keyboard shortcuts** for the complete list. Zoom controls sit at the bottom-right of the preview and can be shown or hidden from **View → Show zoom controls** (the preference is saved automatically). Each settings tab scrolls independently; the tab strip stays fixed while scrolling its contents.
-- Smooth layer dragging moves cached canvas vectors rather than rebuilding the full preview on every mouse event.
+Use **Show import warnings** to review detected issues. The application asks for confirmation before exporting or printing a project with warnings, and copied templates retain source warnings.
 
-## Requirements
+Output that extends beyond the configured sheet margins is rejected rather than silently clipped or moved. The bounds check is conservative and can reject borderline rotated shapes; leave additional space if needed. Printer hardware margins may be larger than the configured margins.
 
-- Python **3.10 or newer**.
-- Tkinter for the desktop interface. On Debian/Ubuntu: `sudo apt install python3 python3-tk`.
-- Drag-and-drop support is bundled with the project; no separate Python package installation is needed. Drop Gerber ZIPs, individual layers, or folders of Gerber/Excellon files directly into the window.
-- Linux printing requires a configured CUPS queue and `lp` or `lpr` (`sudo apt install cups-client`).
-- Windows direct printing and driver settings require `pywin32`; install optional printer support with:
+For 1:1 film, print at **100% / Actual size**, not “fit to page,” and measure a known dimension on the printed result. Windows GDI printing and the physical printer/driver have not been verified here on real hardware; mock tests do not establish physical print accuracy.
 
-  ```powershell
-  py -3 -m pip install -r requirements.txt
-  ```
+Raster caching falls back to a slower vector preview if Pillow is unavailable, the estimated per-sheet cache exceeds 768 MiB, or an allocation fails. The estimate is not a total memory limit; multiple sheets can use more memory. 8× needs approximately 16 times the bitmap memory of 2×.
 
-## Run
+## Install and run
 
-### Linux
-
-```bash
-chmod +x run_linux.sh test_linux.sh
-./run_linux.sh
-```
-
-Or run `python3 diptrace_print.py` directly. To open a supported file on startup, pass its path as an argument.
+Requires Python **3.10 or newer** and Tkinter. Drag-and-drop files are included in `vendor/`.
 
 ### Windows
 
-Install Python 3.10+ with Tcl/Tk, then run `run_windows.bat`. Optional scripts are provided to install direct-print support, run tests, and build a one-file EXE.
+1. Install Python with **Tcl/Tk** enabled.
+2. From the project directory, install runtime dependencies:
+
+   ```powershell
+   py -3 -m pip install -r requirements.txt
+   ```
+
+3. Run `run_windows.bat` or `py -3 diptrace_print.py`.
+
+`pywin32` is needed for direct Windows GDI printing and printer settings; it is included in the Windows requirements.
+
+### Linux
+
+On Debian/Ubuntu, install Tkinter and Pillow through the system package manager:
+
+```bash
+sudo apt install python3 python3-tk python3-pil
+bash run_linux.sh
+```
+
+For direct printing, install `cups-client` and configure a CUPS printer queue. The app submits a temporary PDF with `print-scaling=none`; the printer's hardware margins can still clip page edges.
+
+To open a file at startup, pass its path after the script, for example `python3 diptrace_print.py board.zip`. More installation and Windows executable build details are in [INSTALL.md](INSTALL.md).
+
+## Typical workflow
+
+1. Open or drag in a Gerber ZIP, folder, or individual Gerber/Excellon files.
+2. Review the layer list and import warnings. Select the films and sheets to include in output.
+3. Choose the paper, arrange or copy templates, and configure mirrors, frames and marks as needed.
+4. Export PDF/SVG or print. Verify orientation, polarity, reference dimensions and printer scaling before producing the final film.
 
 ## Keyboard shortcuts
 
 | Shortcut | Action |
 | --- | --- |
-| `Ctrl+O` | Open a Gerber ZIP, layer file, or project files |
-| `Ctrl+E` | Export the current sheet to PDF |
-| `Ctrl+Shift+E` | Export each selected layer to a separate PDF |
+| `Ctrl+O` | Open files |
+| `Ctrl+N` / `Ctrl+W` | New / close virtual sheet |
+| `Ctrl+E` | Export enabled sheets to PDF |
+| `Ctrl+Shift+E` | Export selected layers as separate PDFs |
 | `Ctrl+Shift+S` | Export SVG |
-| `Ctrl+P` | Print the sheet |
-| `Ctrl+S` | Save the current board settings |
-| `Ctrl+Q` | Exit |
-| `Ctrl++` / `Ctrl+-` | Zoom in / out |
-| `Ctrl+0` | Fit the sheet to the preview |
-| `Ctrl+R` | Toggle ruler mode |
-| `Ctrl+Shift+R` | Clear measurements |
-| `Esc` | Exit ruler mode |
+| `Ctrl+P` / `Ctrl+S` | Print / save board settings |
+| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / cut / paste a template |
+| `Delete` | Delete active template |
+| `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Zoom in / out / fit view |
+| `Ctrl+R` / `Ctrl+Shift+R` | Toggle ruler / clear measurements |
+| `Esc` / `Ctrl+Q` | Exit ruler mode / quit |
 
-The same list is available in **Help → Keyboard shortcuts**. Zoom controls can also be shown or hidden via **View → Show zoom controls**.
+The complete list is also available under **Help → Keyboard shortcuts**.
 
-## Build a Windows executable
+## Tests
 
-With Python and Tcl/Tk installed, run:
+On Linux, run:
 
-```powershell
-py -3 -m pip install -r requirements-build.txt
-build_windows_exe.bat
+```bash
+bash test_linux.sh
 ```
 
-The one-file executable is created at `dist/GerberFilmLayout.exe`. The build script includes the bundled drag-and-drop files.
+With `xvfb-run` and `xauth` installed, the script also runs real Tk GUI tests for tabs, copying, raster zoom/drag, grid, warnings, and PDF/SVG layout. Without them it reports that GUI tests were skipped. On Windows, run `test_windows.bat` for non-GUI tests. CI runs Linux and Windows tests on multiple Python versions; print pipelines are mocked, not physical-printer tests.
 
-## GitHub source release
+`tests/fixtures/sample_gerber_set.zip` is a small synthetic test design, not a private PCB project.
 
-To create a clean source ZIP that includes the application, test fixture, documentation, GitHub templates, and bundled drag-and-drop files, run:
+## Source archive and GitHub
+
+Create a clean source archive with:
 
 ```bash
 python3 package_release.py
 ```
 
-The archive is written to `dist/gerber-film-layout-v1.4.34.zip` (the version is read from `VERSION.txt`). See [`GITHUB_PUBLISH.md`](GITHUB_PUBLISH.md) for repository and release steps.
-
-## Verify
-
-```bash
-./test_linux.sh
-```
-
-The test suite checks Gerber parsing, layout/exports, drag-and-drop path handling, settings persistence, independent mirrored-copy transforms, frame hit-testing, and mocked Windows GDI and Linux CUPS print pipelines. It does **not** test a live printer or real Windows/CUPS queue.
-
-The bundled fixture in `tests/fixtures/sample_gerber_set.zip` is a small synthetic Gerber/Excellon design generated for tests; it is not a user's PCB.
+The archive is written to `dist/gerber-film-layout-v1.4.59.zip` using the version in `VERSION.txt`. It contains the source, tests, documentation, GitHub workflow and bundled drag-and-drop dependencies. Extract it and copy the **contents** of the `gerber-film-layout` folder into the repository root. When updating an existing repository, remove obsolete files there separately; copying new files does not delete old ones.
 
 ## Project files
 
-- `diptrace_print.py` — Tkinter interface, preview, layout, exports, and platform-specific print dispatch.
-- `gerber_x2.py` — Gerber X2 / RS-274X and Excellon parser.
-- `windows_print.py` — optional Windows GDI backend.
-- `selftest.py` — parser, geometry, persistence, export, and mocked print tests.
-- `INSTALL.md` — platform installation guide.
-- `THIRD_PARTY_NOTICES.md` — bundled TkinterDnD2 licensing and attribution.
-- `CHANGELOG.md` and `VERSION.txt` — release history and current release highlights.
-- `package_release.py` — creates a clean, reproducible source ZIP for GitHub releases.
-- `GITHUB_METADATA.md` / `GITHUB_PUBLISH.md` — suggested repository details and publishing steps.
-- `.github/ISSUE_TEMPLATE/` and `.github/PULL_REQUEST_TEMPLATE.md` — structured issue and PR forms.
-- `CONTRIBUTING.md` — development and contribution notes.
-- `.github/workflows/tests.yml` — Linux/Windows CI matrix.
+- `diptrace_print.py` — GUI, preview, layout, export and print dispatch.
+- `gerber_x2.py` — Gerber and Excellon parser.
+- `windows_print.py` — Windows GDI printing backend.
+- `selftest.py`, `test_audit_regressions.py`, `gui_*_test.py` — automated tests.
+- `vendor/`, `third_party/`, `THIRD_PARTY_NOTICES.md` — bundled drag-and-drop dependency and licensing.
+- `INSTALL.md`, `CHANGELOG.md`, `VERSION.txt` — installation and release information.
+- `.github/` and `CONTRIBUTING.md` — CI and contribution information.
 
 ## License
 
-MIT. See [`LICENSE`](LICENSE).
+MIT. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

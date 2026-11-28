@@ -66,11 +66,11 @@ def print_sheet_gdi(doc, selected, *, cols, rows, gap, margin, paper, landscape,
     try:
         from diptrace_print import (PAPER_MM, compute_layout_bounds, grid_geometry,
                                     transform_xy, primitive_is_white, is_bottom_layer,
-                                    _cross_points)
+                                    _cross_points, layer_board_bounds, validate_output_placement)
     except ImportError:
         from .diptrace_print import (PAPER_MM, compute_layout_bounds, grid_geometry,
                                      transform_xy, primitive_is_white, is_bottom_layer,
-                                     _cross_points)
+                                     _cross_points, layer_board_bounds, validate_output_placement)
     import win32api
 
     printer_name = printer_name or win32print.GetDefaultPrinter()
@@ -123,10 +123,12 @@ def print_sheet_gdi(doc, selected, *, cols, rows, gap, margin, paper, landscape,
             cross_offset, frame_offset, mirror_pair_enabled)
         page_w, page_h, scale, x0, y0, bw, bh = grid_geometry(
             doc, cols, rows, gap, margin, paper, landscape, fit, layout_bounds)
+        validate_output_placement(doc,selected,transforms,mirror_bottom,negative_mask,
+            frame_enabled,frame_width,crosses_enabled,cross_size,cross_offset,frame_offset,
+            mirror_pair_enabled,cols,rows,gap,margin,page_w,page_h,scale,x0,y0,bw,bh,layout_origin_shift,mirror_alt,cross_width)
         x0+=layout_origin_shift[0]; y0+=layout_origin_shift[1]
         pxmm_x = dpi_x / 25.4 * scale
         pxmm_y = dpi_y / 25.4 * scale
-        minx, miny, maxx, maxy = doc.board_bounds
         instances = [(key, paired) for key in sorted(selected)
                      for paired in ((False, True) if mirror_pair_enabled else (False,))]
         page_mm_h = page_h
@@ -203,6 +205,7 @@ def print_sheet_gdi(doc, selected, *, cols, rows, gap, margin, paper, landscape,
                 oy = y0 + row*(bh+gap)*scale
                 mirror_copy = bool(mirror_alt and col % 2 == 1)
                 for key, paired in instances:
+                    minx, miny, maxx, maxy = layer_board_bounds(doc,key)
                     if negative_mask:
                         corners = [map_xy(x,y,key,ox,oy,mirror_copy,paired) for x,y in
                                    ((minx,miny),(maxx,miny),(maxx,maxy),(minx,maxy))]
@@ -232,7 +235,7 @@ def print_sheet_gdi(doc, selected, *, cols, rows, gap, margin, paper, landscape,
                             center = map_xy(cx,cy,key,ox,oy,mirror_copy,paired)
                             cx_mm = (center[0]+offset_x)*25.4/dpi_x
                             cy_mm = page_mm_h-(center[1]+offset_y)*25.4/dpi_y
-                            draw_circle(cx_mm,cy_mm,p.hole_d/2*scale,
+                            draw_circle(cx_mm,cy_mm,p.hole_d/2,
                                         black if color==white else white,True)
 
                     if frame_enabled and frame_width > 0:

@@ -8,4 +8,4 @@ Upstream project: <https://github.com/Eliav2/tkinterdnd2>
 
 ## Pillow
 
-Pillow is an installed runtime dependency used only for temporary raster previews during interactive movement. It is not copied into the source archive; Windows executable builds bundle the installed Pillow package. Pillow is distributed under the HPND license; see the package metadata and <https://python-pillow.org/> for license details.
+Pillow is an installed runtime dependency used for the cached raster preview. It is not copied into the source archive; Windows executable builds bundle the installed Pillow package. Pillow is distributed under the HPND license; see the package metadata and <https://python-pillow.org/> for license details.
