@@ -5,8 +5,7 @@
 Current version: **1.4.59**. See [CHANGELOG.md](CHANGELOG.md) for the release history.
 
 
-<img width="965" height="799" alt="{22B27E4D-BD42-477F-B220-A5D9955AD604}" src="https://github.com/user-attachments/assets/110cf1f9-72a5-42fa-b863-468feb3f25c2" />
-
+<img width="965" height="799" alt="{C2B5FD99-94D1-46F7-820E-5B57E22646DE}" src="https://github.com/user-attachments/assets/9cc9ddce-3e00-43a9-8851-45be48b48d0c" />
 
 
 
