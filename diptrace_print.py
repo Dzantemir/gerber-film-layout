@@ -123,6 +123,8 @@ def layer_board_bounds(doc: BoardDoc, key: str) -> tuple[float, float, float, fl
     return tuple(doc.board_bounds)
 
 
+# Drawing/assembly/drill layers are legitimately assembled from several files; film layers are not.
+_DUPLICATE_WARN_LAYERS = ("gerber:copper_", "gerber:mask_", "gerber:paste_", "gerber:legend_", "gerber:profile")
 _GERBER_SNIFF = (b"%FS", b"%MO", b"%ADD", b"%AM", b"%TF.FILEFUNCTION")
 _EXCELLON_SNIFF = (b"M48", b";FILE_FORMAT", b";FORMAT={", b"METRIC,", b"INCH,")
 _EXCELLON_TOOL_BYTES_RE = re.compile(rb"(?:^|\n)\s*T0*\d+C[0-9.]+")
@@ -197,7 +199,7 @@ def parse_gerber_sources(sources, filename: str, source_format: str = "Gerber RS
             merged[layer.key] = layer
         else:
             previous = merged[layer.key]
-            if not layer.key.startswith("gerber:drill"):
+            if layer.key.startswith(_DUPLICATE_WARN_LAYERS):
                 # Two files for one copper/mask/legend layer is usually a duplicate export.
                 warnings.append(f"{source_name}: maps to the same layer as {previous.source_name or 'an earlier file'} "
                                 f"({layer.label}); the geometry was merged. Remove a duplicate file if this is unintended.")
@@ -258,14 +260,14 @@ def parse_gerber_zip(path: str) -> BoardDoc:
                 # The header size can lie, so the limit is enforced while reading.
                 with zf.open(info) as member:
                     raw=member.read(MAX_ZIP_MEMBER_BYTES+1)
+                total+=len(raw)   # everything actually decompressed counts, including skipped members
+                if total>MAX_ZIP_TOTAL_BYTES:
+                    raise ValueError(f"The ZIP expands to more than {MAX_ZIP_TOTAL_BYTES//2**20} MiB; refusing to load it.")
                 if len(raw)>MAX_ZIP_MEMBER_BYTES:
                     skipped.append(f"Skipped {name}: larger than {MAX_ZIP_MEMBER_BYTES//2**20} MiB.")
                     continue
                 if not raw.strip():
                     continue
-                total+=len(raw)
-                if total>MAX_ZIP_TOTAL_BYTES:
-                    raise ValueError(f"The ZIP expands to more than {MAX_ZIP_TOTAL_BYTES//2**20} MiB; refusing to load it.")
                 sources.append((name,raw))
     except (zipfile.BadZipFile, OSError) as e:
         raise ValueError(f"Could not open ZIP: {e}") from e
@@ -1391,6 +1393,67 @@ def write_svg(doc: BoardDoc, path: str, selected: set[str], scale: float = 1.0,
     Path(path).write_text("\n".join(parts), encoding="utf-8")
 
 
+SIDEBAR_WRAP = 350
+
+
+class _Tooltip:
+    """Small delayed hover tooltip used to keep long explanations out of the sidebar."""
+
+    def __init__(self, widget, text, delay=450, wrap=320):
+        self.widget = widget
+        self.text = text
+        self.delay = delay
+        self.wrap = wrap
+        self._after = None
+        self._tip = None
+        widget.bind("<Enter>", self._schedule, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+        widget.bind("<ButtonPress>", self._hide, add="+")
+        widget.bind("<Destroy>", self._hide, add="+")
+
+    def _schedule(self, _event=None):
+        self._cancel()
+        try:
+            self._after = self.widget.after(self.delay, self._show)
+        except tk.TclError:
+            self._after = None
+
+    def _cancel(self):
+        if self._after is not None:
+            try:
+                self.widget.after_cancel(self._after)
+            except tk.TclError:
+                pass
+            self._after = None
+
+    def _show(self):
+        self._after = None
+        if self._tip is not None:
+            return
+        try:
+            if not self.widget.winfo_exists():
+                return
+            x = self.widget.winfo_rootx() + 12
+            y = self.widget.winfo_rooty() + self.widget.winfo_height() + 4
+            tip = tk.Toplevel(self.widget)
+            tip.wm_overrideredirect(True)
+            tip.wm_geometry(f"+{x}+{y}")
+            tk.Label(tip, text=self.text, justify="left", wraplength=self.wrap, background="#ffffe1",
+                     relief="solid", borderwidth=1, padx=6, pady=4).pack()
+            self._tip = tip
+        except tk.TclError:
+            self._tip = None
+
+    def _hide(self, _event=None):
+        self._cancel()
+        if self._tip is not None:
+            try:
+                self._tip.destroy()
+            except tk.TclError:
+                pass
+            self._tip = None
+
+
 class PCBPrintApp:
     def __init__(self, root, initial_file=None):
         self.root=root
@@ -1463,6 +1526,7 @@ class PCBPrintApp:
         self._base_source_paths=[]
         self._removed_source_layers=set()
         self._template_clipboard=None
+        self._export_overwrite=None
         self._build_ui()
         self.refresh_printers(silent=True)
         self._load_app_defaults()
@@ -1489,12 +1553,19 @@ class PCBPrintApp:
         self._build_menubar()
         self.zoom_label=tk.StringVar(value="100%")
         statusbar=ttk.Frame(self.root,padding=(10,2)); statusbar.pack(side="bottom",fill="x")
+        self._statusbar=statusbar
         self.file_label=ttk.Label(statusbar,text="No file open",foreground="#555")
         self.file_label.pack(side="left")
 
         main=ttk.Panedwindow(self.root,orient="horizontal"); main.pack(fill="both",expand=True,padx=8,pady=(0,8))
-        left_host=ttk.Frame(main,width=430); main.add(left_host,weight=0)
+        left_host=ttk.Frame(main,width=450); main.add(left_host,weight=0)
         right=ttk.Frame(main); main.add(right,weight=1)
+
+        # Persistent action bar: export/print must never be hidden behind a tab.
+        actions=ttk.Frame(left_host,padding=(0,6,0,0)); actions.pack(side="bottom",fill="x")
+        ttk.Button(actions,text="Export PDF…",command=self.export_pdf).pack(side="left",fill="x",expand=True)
+        ttk.Button(actions,text="Export SVG…",command=self.export_svg).pack(side="left",fill="x",expand=True,padx=4)
+        ttk.Button(actions,text="Print…",command=self.print_sheet).pack(side="left",fill="x",expand=True)
 
         self.settings_notebook=ttk.Notebook(left_host)
         self.settings_notebook.pack(fill="both",expand=True)
@@ -1513,10 +1584,12 @@ class PCBPrintApp:
             self.settings_notebook.add(page,text=title)
             self._tab_scroll_canvases[canvas]=page
             return content
+        # Everything that belongs to a layer (visibility, copies, print, mirror,
+        # position, rotation, negative) lives in one tab; the other tabs hold
+        # settings shared by the whole sheet or the whole film.
         layers_tab=_scrollable_tab("Layers")
+        frame_tab=_scrollable_tab("Frame & marks")
         sheet_tab=_scrollable_tab("Sheet")
-        photo_tab=_scrollable_tab("Film")
-        placement_tab=_scrollable_tab("Placement")
         program_tab=_scrollable_tab("App")
 
         def _sidebar_wheel(e):
@@ -1533,39 +1606,92 @@ class PCBPrintApp:
         for ev in ("<MouseWheel>","<Button-4>","<Button-5>"):
             self.root.bind_all(ev,_sidebar_wheel,add="+")
 
+        wrap=SIDEBAR_WRAP
+        def hint(parent,text,**kw):
+            lbl=ttk.Label(parent,text=text,wraplength=wrap,justify="left",foreground="#555",**kw)
+            lbl.pack(fill="x",pady=(2,2))
+            return lbl
+
+        # ------------------------------------------------------------ Layers
         self.layers_frame=lf=ttk.LabelFrame(layers_tab,text="Layers",padding=7); lf.pack(fill="x",expand=False)
-        self.layers_hint=ttk.Label(lf,text="",wraplength=350,justify="left",foreground="#555")
-        self.layers_hint.pack(fill="x",pady=(0,5))
+        self.layers_hint=ttk.Label(lf,text="",wraplength=wrap,justify="left",foreground="#555")
+        self.layers_hint.pack(fill="x",pady=(0,4))
         # A single outer sidebar scrollbar handles both the layer list and settings;
         # avoid nesting another scrollable canvas inside the same panel.
         self.layer_inner=ttk.Frame(lf)
         self.layer_inner.pack(fill="x",expand=False)
-        quick=ttk.Frame(lf); quick.pack(fill="x",pady=(5,0))
-        quick_row1=ttk.Frame(quick); quick_row1.pack(fill="x")
-        self.quick_group_rows=[quick_row1]
-        ttk.Button(quick_row1,text="Select all for group",command=lambda:self.set_all_layers(True)).pack(side="left")
-        ttk.Button(quick_row1,text="Clear all",command=lambda:self.set_all_layers(False)).pack(side="left",padx=5)
-        ttk.Button(quick_row1,text="Copper layers",command=self.only_copper).pack(side="left")
-        quick_row2=ttk.Frame(quick); quick_row2.pack(fill="x",pady=(4,0))
-        self.quick_group_rows.append(quick_row2)
-        ttk.Button(quick_row2,text="Top side",command=lambda:self.choose_side("top")).pack(side="left")
-        ttk.Button(quick_row2,text="Bottom side",command=lambda:self.choose_side("bottom")).pack(side="left",padx=5)
-        quick_row3=ttk.Frame(quick); quick_row3.pack(fill="x",pady=(4,0))
-        ttk.Button(quick_row3,text="Top film",command=lambda:self.choose_photomask_side("top")).pack(side="left")
-        ttk.Button(quick_row3,text="Bottom film",command=lambda:self.choose_photomask_side("bottom")).pack(side="left",padx=5)
-
-        setup=ttk.LabelFrame(sheet_tab,text="Print and layout",padding=8); setup.pack(fill="x")
-        self.sheet_print_var=tk.BooleanVar(value=True)
-        ttk.Checkbutton(setup,text="Include entire sheet in print/export",variable=self.sheet_print_var,
-                        command=self._sheet_print_changed).pack(anchor="w",pady=(0,4))
-        self.paper_var=tk.StringVar(value="A4")
-        self.orient_var=tk.StringVar(value="Portrait")
-        self.cols_var=tk.StringVar(value="2"); self.rows_var=tk.StringVar(value="4")
-        self.gap_var=tk.StringVar(value="5"); self.margin_var=tk.StringVar(value="5")
-        self.fit_var=tk.BooleanVar(value=False)
+        self.quick_group_rows=[]
+        self.mirror_pair_var=tk.BooleanVar(value=True)
         self.mirror_alt_var=tk.BooleanVar(value=False)
-        self.mirror_bottom_var=tk.BooleanVar(value=True)
+        self.cols_var=tk.StringVar(value="2"); self.rows_var=tk.StringVar(value="4")
+        self.grid_hint=tk.StringVar(value="Each layer has its own cols × rows copy count.")
+        ttk.Separator(lf,orient="horizontal").pack(fill="x",pady=(6,4))
+        self.mirror_pair_chk=ttk.Checkbutton(lf,text="Print a mirrored pair for each layer",variable=self.mirror_pair_var,command=self._selection_changed)
+        self.mirror_pair_chk.pack(anchor="w")
+        _Tooltip(self.mirror_pair_chk,"The original and its mirrored copy are placed side by side. Cut them out and align them toner-side to toner-side.")
+        self.mirror_alt_check=ttk.Checkbutton(lf,text="Mirror every other column",variable=self.mirror_alt_var,command=self.redraw)
+        self.mirror_alt_check.pack(anchor="w",pady=(2,0))
+        _Tooltip(self.mirror_alt_check,"Available when pairs are off and a layer has more than one column of copies.")
+        ttk.Label(lf,textvariable=self.grid_hint,wraplength=wrap,justify="left",foreground="#555").pack(fill="x",pady=(4,2))
+        apply_all=ttk.Button(lf,text="Apply active layer's copies to all checked layers",command=self._apply_copies_to_all_checked)
+        apply_all.pack(fill="x",pady=(2,0))
+
+        self.inspector_frame=trans=ttk.LabelFrame(layers_tab,text="Selected layer",padding=8); trans.pack(fill="x",pady=(8,0))
+        self.active_mirror_copy_var=tk.BooleanVar(value=False)
+        self.independent_copies_var=tk.BooleanVar(value=False)
+        self.move_x_var=tk.StringVar(value="0")
+        self.move_y_var=tk.StringVar(value="0")
+        self.angle_var=tk.StringVar(value="0")
+        self.sync_pair_var=tk.BooleanVar(value=False)
+        self.drag_group_var=tk.BooleanVar(value=False)
+        target_row=ttk.Frame(trans); target_row.pack(fill="x",pady=(0,4))
+        ttk.Label(target_row,text="Layer").pack(side="left",padx=(0,6))
+        self.transform_layer_combo=ttk.Combobox(target_row,textvariable=self.active_layer_var,state="readonly",width=20)
+        self.transform_layer_combo.pack(side="left",fill="x",expand=True)
+        self.transform_layer_combo.bind("<<ComboboxSelected>>",self._target_layer_changed)
+        _Tooltip(self.transform_layer_combo,"The layer that the position, rotation and negative controls below apply to. You can also pick it with the radio button in the list or by clicking a film on the sheet.")
+
+        pos=ttk.Frame(trans); pos.pack(fill="x",pady=(2,2))
+        self._field_grid(pos,[("X (mm)",self.move_x_var),("Y (mm)",self.move_y_var),("Rotation (°)",self.angle_var)],per_row=3)
+        btns=ttk.Frame(trans); btns.pack(fill="x",pady=(3,0))
+        ttk.Button(btns,text="Apply",command=self.apply_transform).pack(side="left",fill="x",expand=True)
+        ttk.Button(btns,text="Reset",command=self.reset_transform).pack(side="left",fill="x",expand=True,padx=(4,0))
+        ttk.Button(btns,text="↶ 90°",width=7,command=lambda:self.rotate_active_90(1)).pack(side="left",padx=(4,0))
+        ttk.Button(btns,text="↷ 90°",width=7,command=lambda:self.rotate_active_90(-1)).pack(side="left",padx=(4,0))
+        hint(trans,"On the sheet: left-drag moves a film, Shift + horizontal drag rotates it.")
+
+        ttk.Separator(trans,orient="horizontal").pack(fill="x",pady=(4,4))
+        c1=ttk.Checkbutton(trans,text="Edit mirrored copy independently",variable=self.active_mirror_copy_var,command=self._active_layer_changed)
+        c1.pack(anchor="w",pady=1)
+        _Tooltip(c1,"Move and rotate the mirrored half of a pair separately from the original.")
+        c2=ttk.Checkbutton(trans,text="Edit grid copies independently",variable=self.independent_copies_var,command=self._grid_copy_mode_changed)
+        c2.pack(anchor="w",pady=1)
+        _Tooltip(c2,"When a layer has several copies, enable this and click a copy to move or rotate it on its own. Disable it to move all copies of the layer together.")
+        c3=ttk.Checkbutton(trans,text="Move matching top/bottom layer together",variable=self.sync_pair_var)
+        c3.pack(anchor="w",pady=1)
+        _Tooltip(c3,"By default X/Y/rotation affect only the selected film. Enable to link the matching top and bottom layer.")
+        self.drag_group_chk=ttk.Checkbutton(trans,text="Drag all checked layers together",variable=self.drag_group_var)
+        self.drag_group_chk.pack(anchor="w",pady=1)
+        ttk.Button(trans,text="Auto-arrange checked layers",command=self.auto_arrange_layers).pack(fill="x",pady=(5,0))
+
+        ttk.Separator(trans,orient="horizontal").pack(fill="x",pady=(8,4))
+        self.negative_scope_var=tk.StringVar(value="All films")
         self.negative_var=tk.BooleanVar(value=False)
+        scope_row=ttk.Frame(trans); scope_row.pack(fill="x",pady=(0,2))
+        ttk.Label(scope_row,text="Negative for").pack(side="left",padx=(0,6))
+        self.negative_scope_combo=ttk.Combobox(scope_row,textvariable=self.negative_scope_var,
+            values=("All films","Selected layer","Selected copy"),state="readonly")
+        self.negative_scope_combo.pack(side="left",fill="x",expand=True)
+        self.negative_scope_combo.bind("<<ComboboxSelected>>",self._negative_scope_changed)
+        _Tooltip(self.negative_scope_combo,"Choose what the negative switch below affects. For a single copy, enable independent grid-copy editing and click the copy on the sheet.")
+        self.negative_check=ttk.Checkbutton(trans,text="Negative for photoresist (clear artwork on black)",variable=self.negative_var)
+        self.negative_check.pack(anchor="w")
+        self.negative_target_hint=tk.StringVar(value="All films")
+        ttk.Label(trans,textvariable=self.negative_target_hint,wraplength=wrap,justify="left",foreground="#555").pack(fill="x",pady=(2,0))
+        self.negative_var.trace_add("write",self._negative_value_changed)
+        self.active_layer_var.trace_add("write",self._update_inspector_title)
+
+        # ------------------------------------------------------- Frame & marks
         self.frame_var=tk.BooleanVar(value=True)
         self.frame_width_var=tk.StringVar(value="0.25")
         self.frame_offset_var=tk.StringVar(value="1.0")
@@ -1573,45 +1699,65 @@ class PCBPrintApp:
         self.cross_size_var=tk.StringVar(value="2.5")
         self.cross_offset_var=tk.StringVar(value="2.0")
         self.cross_width_var=tk.StringVar(value="0.10")
+        frame_box=ttk.LabelFrame(frame_tab,text="Black frame",padding=8); frame_box.pack(fill="x")
+        fc=ttk.Checkbutton(frame_box,text="Unfilled black frame OUTSIDE the board",variable=self.frame_var,command=self.redraw)
+        fc.pack(anchor="w")
+        fgrid=ttk.Frame(frame_box); fgrid.pack(fill="x",pady=(4,0))
+        self._field_grid(fgrid,[("Width (mm)",self.frame_width_var),("Offset (mm)",self.frame_offset_var)])
+        hint(frame_box,"The offset is measured to the frame's inner edge. The stroke is placed outside the board and never crosses into it. The black field of a negative belongs to layer inversion, not to the frame.")
+        marks_box=ttk.LabelFrame(frame_tab,text="Corner registration marks",padding=8); marks_box.pack(fill="x",pady=(8,0))
+        ttk.Checkbutton(marks_box,text="Corner registration marks",variable=self.crosses_var,command=self.redraw).pack(anchor="w")
+        mgrid=ttk.Frame(marks_box); mgrid.pack(fill="x",pady=(4,0))
+        self._field_grid(mgrid,[("Length (mm)",self.cross_size_var),("Offset (mm)",self.cross_offset_var),("Width (mm)",self.cross_width_var)])
+        hint(marks_box,"With a frame enabled, mark offsets are measured from its outer edge; otherwise from the board edge. Use identical settings for both films.")
+        for v in [self.frame_width_var,self.frame_offset_var,self.cross_size_var,self.cross_offset_var,self.cross_width_var]:
+            v.trace_add("write",lambda *_:self.redraw())
+
+        # ---------------------------------------------------------------- Sheet
+        self.sheet_print_var=tk.BooleanVar(value=True)
+        self.paper_var=tk.StringVar(value="A4")
+        self.orient_var=tk.StringVar(value="Portrait")
+        self.gap_var=tk.StringVar(value="5"); self.margin_var=tk.StringVar(value="5")
+        self.fit_var=tk.BooleanVar(value=False)
+        self.mirror_bottom_var=tk.BooleanVar(value=True)
         self.scale_label=tk.StringVar(value="Scale: 100% (1:1)")
-        self._field(setup,"Paper size",self.paper_var,values=list(PAPER_MM.keys()))
-        self._field(setup,"Orientation",self.orient_var,values=["Portrait","Landscape"])
-        printer_row=ttk.Frame(setup); printer_row.pack(fill="x",pady=2)
-        ttk.Label(printer_row,text="Printer",width=25).pack(side="left")
+        paper_box=ttk.LabelFrame(sheet_tab,text="Paper and printer",padding=8); paper_box.pack(fill="x")
+        ttk.Checkbutton(paper_box,text="Include entire sheet in print/export",variable=self.sheet_print_var,
+                        command=self._sheet_print_changed).pack(anchor="w",pady=(0,4))
+        self._field(paper_box,"Paper size",self.paper_var,values=list(PAPER_MM.keys()),label_width=14)
+        self._field(paper_box,"Orientation",self.orient_var,values=["Portrait","Landscape"],label_width=14)
+        printer_row=ttk.Frame(paper_box); printer_row.pack(fill="x",pady=2)
+        ttk.Label(printer_row,text="Printer",width=14).pack(side="left")
         self.printer_combo=ttk.Combobox(printer_row,textvariable=self.printer_var,
                                          values=[],state="readonly",width=14)
         self.printer_combo.pack(side="left",fill="x",expand=True)
         self.printer_refresh_button=ttk.Button(printer_row,text="↻",width=3,
                                                 command=self.refresh_printers)
         self.printer_refresh_button.pack(side="left",padx=(4,0))
-        if os.name!="nt":
+        _Tooltip(self.printer_refresh_button,"Refresh the printer list")
+        if os.name=="nt":
+            props=ttk.Button(printer_row,text="⚙",width=3,command=self.open_printer_settings)
+            props.pack(side="left",padx=(4,0))
+            _Tooltip(props,"Printer settings…")
+        else:
             self.file_menu.entryconfigure(self.printer_settings_menu_index,state="disabled")
-        self.cols_widget=self._field(setup,"Copies across",self.cols_var)
-        self.rows_widget=self._field(setup,"Copies down",self.rows_var)
-        for w in (self.cols_widget,self.rows_widget):
-            w.bind("<FocusOut>",self._normalize_active_copy_inputs,add="+")
-            w.bind("<Return>",self._normalize_active_copy_inputs,add="+")
-        ttk.Button(setup,text="Apply copies to all checked layers",
-                   command=self._apply_copies_to_all_checked).pack(fill="x",pady=(2,4))
-        self._field(setup,"Tile gap (mm)",self.gap_var)
-        ttk.Label(setup,text="Layout updates automatically for copy counts, mirrored pairs, frame, registration marks, and tile gap.",wraplength=345,justify="left",foreground="#555").pack(fill="x",pady=(2,4))
-        self._field(setup,"Page margins (mm)",self.margin_var)
-        self.mirror_alt_check=ttk.Checkbutton(setup,text="Mirror every other column",variable=self.mirror_alt_var,command=self.redraw)
-        self.mirror_alt_check.pack(anchor="w",pady=(4,0))
-        self.grid_hint=tk.StringVar(value="Each layer has its own cols × rows copy count.")
-        ttk.Label(setup,textvariable=self.grid_hint,wraplength=345,justify="left",foreground="#555").pack(fill="x",pady=(2,0))
-        ttk.Label(setup,text="Bottom layers are mirrored automatically. Print scale is 1:1; the app reports when a layout does not fit.",wraplength=345,justify="left",foreground="#555").pack(fill="x",pady=(3,0))
-        ttk.Label(setup,textvariable=self.scale_label,font=("Segoe UI",9,"bold")).pack(anchor="w",pady=(5,0))
+        hint(paper_box,"Print scale is 1:1. When printing an exported PDF, use 100% / Actual size, not Fit to page.")
 
-        aids=ttk.LabelFrame(sheet_tab,text="Virtual-sheet aids",padding=8); aids.pack(fill="x",pady=(8,0))
+        layout_box=ttk.LabelFrame(sheet_tab,text="Layout",padding=8); layout_box.pack(fill="x",pady=(8,0))
+        lgrid=ttk.Frame(layout_box); lgrid.pack(fill="x")
+        self._field_grid(lgrid,[("Tile gap (mm)",self.gap_var),("Margins (mm)",self.margin_var)])
+        ttk.Label(layout_box,textvariable=self.scale_label,font=("Segoe UI",9,"bold")).pack(anchor="w",pady=(5,0))
+        hint(layout_box,"The layout updates automatically when copy counts, mirrored pairs, frame, marks, gap or margins change. Bottom layers are mirrored automatically; the app reports when a layout does not fit.")
+
+        aids=ttk.LabelFrame(sheet_tab,text="Grid and ruler",padding=8); aids.pack(fill="x",pady=(8,0))
         self.grid_visible_var=tk.BooleanVar(value=False)
         self.grid_spacing_var=tk.StringVar(value="5")
         self.grid_snap_var=tk.BooleanVar(value=False)
         ttk.Checkbutton(aids,text="Show grid on virtual sheet",variable=self.grid_visible_var,command=self.redraw).pack(anchor="w")
-        self._field(aids,"Grid spacing (mm)",self.grid_spacing_var)
+        agrid=ttk.Frame(aids); agrid.pack(fill="x",pady=(2,0))
+        self._field_grid(agrid,[("Grid spacing (mm)",self.grid_spacing_var)],per_row=1)
         ttk.Checkbutton(aids,text="Snap films to grid while dragging",variable=self.grid_snap_var,command=self.redraw).pack(anchor="w")
-        ttk.Label(aids,text="Ruler usage",font=("TkDefaultFont",9,"bold")).pack(anchor="w",pady=(5,0))
-        ttk.Label(aids,text="Choose View → Ruler mode, then drag from point A to point B. Release to keep a measurement; drag again for another. Press Esc to exit ruler mode. Use View → Clear measurements to remove all marks. Measurements are preview-only.",wraplength=345,justify="left",foreground="#555").pack(fill="x",pady=(4,0))
+        hint(aids,"Ruler: View → Ruler mode (Ctrl+R), drag from A to B. Esc exits; View → Clear measurements removes the marks. Measurements are preview-only.")
         self.grid_spacing_var.trace_add("write",lambda *_:self.redraw())
         for v in [self.paper_var,self.orient_var]:
             v.trace_add("write",self._paper_setting_changed)
@@ -1620,76 +1766,10 @@ class PCBPrintApp:
         for v in [self.gap_var,self.margin_var]:
             v.trace_add("write",lambda *_:self.redraw())
 
-        photo=ttk.LabelFrame(photo_tab,text="Photomask film",padding=8); photo.pack(fill="x")
-        self.mirror_pair_var=tk.BooleanVar(value=True)
-        self.mirror_pair_chk=ttk.Checkbutton(photo,text="Print a mirrored pair for each layer",variable=self.mirror_pair_var,command=self._selection_changed)
-        self.mirror_pair_chk.pack(anchor="w")
-        ttk.Label(photo,text="The original and mirrored copy are placed side by side. Cut them out and align them toner-side to toner-side.",wraplength=345,justify="left",foreground="#555").pack(fill="x",pady=(0,4))
-        self.negative_scope_var=tk.StringVar(value="All films")
-        scope_row=ttk.Frame(photo); scope_row.pack(fill="x",pady=(2,2))
-        ttk.Label(scope_row,text="Apply negative to",width=20).pack(side="left")
-        self.negative_scope_combo=ttk.Combobox(scope_row,textvariable=self.negative_scope_var,
-            values=("All films","Selected layer","Selected copy"),state="readonly")
-        self.negative_scope_combo.pack(side="left",fill="x",expand=True)
-        self.negative_scope_combo.bind("<<ComboboxSelected>>",self._negative_scope_changed)
-        self.negative_check=ttk.Checkbutton(photo,text="Negative for photoresist",variable=self.negative_var)
-        self.negative_check.pack(anchor="w")
-        self.negative_target_hint=tk.StringVar(value="All films")
-        ttk.Label(photo,textvariable=self.negative_target_hint,wraplength=345,justify="left",foreground="#555").pack(fill="x",pady=(2,2))
-        ttk.Label(photo,text="Select a layer or click a copy on the sheet. In copy mode, independent copy selection is enabled. Negative makes artwork clear on a black background.",wraplength=345,justify="left",foreground="#444").pack(fill="x",pady=(2,5))
-        self.negative_var.trace_add("write",self._negative_value_changed)
-        ttk.Checkbutton(photo,text="Unfilled black frame OUTSIDE the board",variable=self.frame_var,command=self.redraw).pack(anchor="w")
-        self._field(photo,"Frame width (mm)",self.frame_width_var)
-        self._field(photo,"Frame offset (mm)",self.frame_offset_var)
-        ttk.Label(photo,text="The offset is measured to the frame inner edge. The stroke is placed outside the board and never crosses into it. The black negative field inside the frame belongs to layer inversion, not the frame.",wraplength=345,justify="left",foreground="#555").pack(fill="x",pady=(2,4))
-        ttk.Checkbutton(photo,text="Corner registration marks",variable=self.crosses_var,command=self.redraw).pack(anchor="w",pady=(3,0))
-        self._field(photo,"Mark length (mm)",self.cross_size_var)
-        self._field(photo,"Mark offset (mm)",self.cross_offset_var)
-        self._field(photo,"Mark width (mm)",self.cross_width_var)
-        ttk.Label(photo,text="With a frame enabled, mark offsets are measured from its outer edge; otherwise they are measured from the board edge. Use identical settings for both films.",wraplength=345,justify="left",foreground="#555").pack(fill="x",pady=(4,0))
-        for v in [self.frame_width_var,self.frame_offset_var,self.cross_size_var,self.cross_offset_var,self.cross_width_var]:
-            v.trace_add("write",lambda *_:self.redraw())
-
-        trans=ttk.LabelFrame(placement_tab,text="Layer rotation and manual placement",padding=8); trans.pack(fill="x")
-        target_row=ttk.Frame(trans); target_row.pack(fill="x",pady=(0,4))
-        ttk.Label(target_row,text="Layer to edit",width=25).pack(side="left")
-        self.transform_layer_combo=ttk.Combobox(target_row,textvariable=self.active_layer_var,state="readonly",width=20)
-        self.transform_layer_combo.pack(side="right",fill="x",expand=True)
-        self.transform_layer_combo.bind("<<ComboboxSelected>>",self._target_layer_changed)
-        self.active_mirror_copy_var=tk.BooleanVar(value=False)
-        ttk.Checkbutton(trans,text="Edit mirrored copy independently",
-                        variable=self.active_mirror_copy_var,
-                        command=self._active_layer_changed).pack(anchor="w",pady=(2,4))
-        self.independent_copies_var=tk.BooleanVar(value=False)
-        ttk.Checkbutton(trans,text="Edit grid copies independently",
-                        variable=self.independent_copies_var,
-                        command=self._grid_copy_mode_changed).pack(anchor="w",pady=(2,4))
-        ttk.Label(trans,text="When any layer has multiple copies, enable this and click a copy to move or rotate it independently. Disable it to move all copies of a layer together.",wraplength=345,justify="left",foreground="#555").pack(fill="x",pady=(0,3))
-        trow=ttk.Frame(trans); trow.pack(fill="x")
-        self.move_x_var=tk.StringVar(value="0")
-        self.move_y_var=tk.StringVar(value="0")
-        self.angle_var=tk.StringVar(value="0")
-        self._field(trow,"Sheet X offset (mm)",self.move_x_var)
-        self._field(trow,"Sheet Y offset (mm)",self.move_y_var)
-        self._field(trow,"Rotation (°)",self.angle_var)
-        self.sync_pair_var=tk.BooleanVar(value=False)
-        ttk.Checkbutton(trans,text="Move matching top/bottom layer together",variable=self.sync_pair_var).pack(anchor="w",pady=(3,0))
-        ttk.Label(trans,text="By default, X/Y/rotation affect only the selected film. Top/bottom links can be enabled separately.",wraplength=345,justify="left",foreground="#555").pack(fill="x",pady=(0,3))
-        self.drag_group_var=tk.BooleanVar(value=False)
-        self.drag_group_chk=ttk.Checkbutton(trans,text="Drag all checked layers together",variable=self.drag_group_var)
-        self.drag_group_chk.pack(anchor="w")
-        buttons=ttk.Frame(trans); buttons.pack(fill="x",pady=(5,0))
-        ttk.Button(buttons,text="Apply to layer / group",command=self.apply_transform).pack(side="left",fill="x",expand=True)
-        ttk.Button(buttons,text="Reset layer",command=self.reset_transform).pack(side="left",padx=(5,0))
-        rotate_buttons=ttk.Frame(trans); rotate_buttons.pack(fill="x",pady=(5,0))
-        ttk.Button(rotate_buttons,text="↶ 90° left",command=lambda:self.rotate_active_90(1)).pack(side="left",fill="x",expand=True)
-        ttk.Button(rotate_buttons,text="↷ 90° right",command=lambda:self.rotate_active_90(-1)).pack(side="left",fill="x",expand=True,padx=(5,0))
-        ttk.Button(trans,text="Auto-arrange checked layers",command=self.auto_arrange_layers).pack(fill="x",pady=(5,0))
-        ttk.Label(trans,text="Click or drag the original and mirrored copy independently: left-drag moves; Shift + horizontal drag rotates. When enabled, the frame is also a drag target. The buttons rotate the active copy by 90°; enter exact X/Y/angle values above.",wraplength=345,justify="left",foreground="#555").pack(fill="x",pady=(5,0))
-
+        # ------------------------------------------------------------------ App
         app_defaults=ttk.LabelFrame(program_tab,text="Application defaults",padding=8)
         app_defaults.pack(fill="x")
-        ttk.Label(app_defaults,text="Used for projects without a saved board profile. A board-specific profile takes priority.",wraplength=345,justify="left",foreground="#555").pack(fill="x",pady=(0,5))
+        hint(app_defaults,"Used for projects without a saved board profile. A board-specific profile takes priority.")
         self.show_layer_tooltip_var=tk.BooleanVar(value=True)
         ttk.Checkbutton(app_defaults,text="Show layer-name tooltip when hovering over a film",
                         variable=self.show_layer_tooltip_var,
@@ -1704,8 +1784,8 @@ class PCBPrintApp:
             values=("1×","2×","3×","4×","8×"),state="readonly",width=7)
         self.raster_quality_combo.pack(side="right")
         self.raster_quality_combo.bind("<<ComboboxSelected>>",self._raster_quality_changed)
-        ttk.Label(app_defaults,text="Higher values look sharper when zoomed in, but use more memory and take longer to prepare. 8× uses 16 times the bitmap memory of 2× and may slow down or exhaust memory on large windows or many layers. PDF/SVG and print stay vector.",wraplength=345,justify="left",foreground="#555").pack(fill="x",pady=(0,6))
-        default_buttons=ttk.Frame(app_defaults); default_buttons.pack(fill="x")
+        _Tooltip(self.raster_quality_combo,"Higher values look sharper when zoomed in, but use more memory and take longer to prepare. 8× uses 16 times the bitmap memory of 2× and may slow down or exhaust memory on large windows or many layers. PDF/SVG and print stay vector.")
+        default_buttons=ttk.Frame(app_defaults); default_buttons.pack(fill="x",pady=(6,0))
         ttk.Button(default_buttons,text="Save current values as defaults",command=self._save_app_defaults).pack(fill="x")
         ttk.Button(default_buttons,text="Reset defaults",command=self._reset_app_defaults).pack(fill="x",pady=(4,0))
 
@@ -1713,13 +1793,12 @@ class PCBPrintApp:
         self.status_var=tk.StringVar(value=("Ready — drop a Gerber ZIP, files, or project folder into the window" if DND_FILES is not None else "Ready — install tkinterdnd2 to enable drag and drop"))
         project_info=ttk.LabelFrame(program_tab,text="Current project",padding=8)
         project_info.pack(fill="x",pady=(8,0))
-        ttk.Label(project_info,textvariable=self.info_var,wraplength=345,justify="left").pack(fill="x")
-        ttk.Label(project_info,textvariable=self.status_var,wraplength=345,foreground="#8a4b00",justify="left").pack(fill="x",pady=(4,0))
+        ttk.Label(project_info,textvariable=self.info_var,wraplength=wrap,justify="left").pack(fill="x")
+        ttk.Label(self._statusbar,textvariable=self.status_var,foreground="#8a4b00").pack(side="right")
         self.import_warnings_var=tk.StringVar(value="")
-        ttk.Label(project_info,textvariable=self.import_warnings_var,wraplength=345,
+        ttk.Label(project_info,textvariable=self.import_warnings_var,wraplength=wrap,
                   foreground="#9a3b00",justify="left").pack(fill="x",pady=(4,0))
         ttk.Button(project_info,text="Show import warnings",command=self._show_import_warnings).pack(anchor="w",pady=(2,0))
-        ttk.Label(program_tab,text="For true-size output, check printer scaling. When printing an exported PDF, use 100% / Actual size, not Fit to page.",wraplength=345,foreground="#555",justify="left").pack(fill="x",pady=(8,0))
 
         sheet_bar=ttk.Frame(right)
         sheet_bar.pack(fill="both",expand=True)
@@ -2251,9 +2330,32 @@ class PCBPrintApp:
         self._toggle_measure_mode()
         return "break"
 
-    def _field(self,parent,label,var,values=None):
+    def _update_inspector_title(self,*_):
+        frame=getattr(self,"inspector_frame",None)
+        if frame is None:
+            return
+        name=self.active_layer_var.get()
+        try:
+            frame.configure(text=f"Selected layer — {name}" if name else "Selected layer")
+        except tk.TclError:
+            pass
+
+    def _field_grid(self,parent,items,per_row=2):
+        """Lay out several 'label + entry' pairs compactly; returns the entry widgets."""
+        widgets=[]
+        for i,(label,var) in enumerate(items):
+            r,c=divmod(i,per_row)
+            ttk.Label(parent,text=label).grid(row=r,column=c*2,sticky="w",padx=(0 if c==0 else 10,4),pady=2)
+            entry=ttk.Entry(parent,textvariable=var,width=7)
+            entry.grid(row=r,column=c*2+1,sticky="ew",pady=2)
+            widgets.append(entry)
+        for c in range(per_row):
+            parent.grid_columnconfigure(c*2+1,weight=1)
+        return widgets
+
+    def _field(self,parent,label,var,values=None,label_width=25):
         row=ttk.Frame(parent); row.pack(fill="x",pady=2)
-        ttk.Label(row,text=label,width=25).pack(side="left")
+        ttk.Label(row,text=label,width=label_width).pack(side="left")
         if values:
             widget=ttk.Combobox(row,textvariable=var,values=values,state="readonly",width=12)
         else:
@@ -2560,7 +2662,8 @@ class PCBPrintApp:
         return base/"PCB_Print_Test_Modification"/"settings.json"
 
     def _read_settings_store(self):
-        """Return the settings dict. An unreadable file is moved to *.corrupt, never silently wiped."""
+        """Return the settings dict. Corrupt content is kept as settings.json.corrupt-<time>; a file that
+        cannot be read at all raises OSError, so nothing is ever replaced by an empty store."""
         path=self._settings_store_path()
         try:
             store=json.loads(path.read_text(encoding="utf-8"))
@@ -2570,9 +2673,10 @@ class PCBPrintApp:
             raise ValueError("settings root is not an object")
         except FileNotFoundError:
             return {"boards":{}}
-        except (OSError,ValueError):
-            try: path.replace(path.with_suffix(path.suffix+".corrupt"))
-            except OSError: pass
+        except ValueError:
+            # Corrupt content: keep it under a unique name. If that is impossible the OSError propagates,
+            # so the caller aborts instead of overwriting the user's data with an empty store.
+            path.replace(path.with_name(f"{path.name}.corrupt-{time.time_ns()}"))
             return {"boards":{}}
 
     def _write_settings_store(self,store):
@@ -3000,7 +3104,7 @@ class PCBPrintApp:
     def copy_active_template(self):
         key=self._active_key()
         if not self.doc or not key:
-            self.status_var.set("Select a template in Placement before copying.")
+            self.status_var.set("Select a template on the sheet before copying.")
             return False
         cell=self._active_grid_cell()
         bottom=bool(self.mirror_bottom_var.get() and is_bottom_layer(key))
@@ -3016,6 +3120,7 @@ class PCBPrintApp:
             # Preserve the effective orientation, including automatic Bottom
             # reflection: the copied template key itself has no Bottom role.
             "mirrored":effective_mirror,
+            "paired":paired,
             "print":self.print_vars[key].get() if key in self.print_vars else True,
             "negative":self._negative_for(key,*(cell or (0,0)),paired),
             "copies":self._layer_copies(key),
@@ -3132,7 +3237,10 @@ class PCBPrintApp:
         for layer,var in self.vars.items(): var.set(layer==key or layer in old_selected)
         for layer,var in self.print_vars.items(): var.set(layer==key or layer in old_print)
         self.layer_transforms.update({k:v for k,v in old_transforms.items() if k in self.doc.layer_labels})
-        self.layer_transforms[key]=LayerTransform(angle_deg=clip["transform"].angle_deg)
+        # The pair copy applies its angle before the reflection, a mirrored template after it: the same
+        # visible rotation needs the opposite sign (reflect∘R(θ) = R(-θ)∘reflect).
+        pasted_angle=-clip["transform"].angle_deg if clip.get("paired") else clip["transform"].angle_deg
+        self.layer_transforms[key]=LayerTransform(angle_deg=pasted_angle)
         if "negative" in clip:
             self.doc._negative_layers=getattr(self.doc,"_negative_layers",{})
             self.doc._negative_layers[key]=bool(clip["negative"])
@@ -3225,10 +3333,20 @@ class PCBPrintApp:
         if hasattr(self,"mirror_pair_chk"):
             self.mirror_pair_chk.state(["!disabled"])
         self.layers_frame.configure(text="Gerber films on sheet")
-        self.layers_hint.configure(text="Layer name toggles preview. Columns × rows beside each layer set its copy count. Print independently includes it in output. Mirror changes this template's orientation without adding a pair, and applies to every copy. Choose a layer in Placement to edit it.")
-        for row in self.quick_group_rows: row.pack_forget()
+        self.layers_hint.configure(text="Tick a layer to show it. Copies sets columns × rows, Print includes it in the output, Mirror flips its template. The round button picks the layer edited in «Selected layer» below.")
         self.drag_group_chk.state(["!disabled"])
         labels_seen=set(); display_values=[]
+        inner=self.layer_inner
+        inner.grid_columnconfigure(1,weight=1)
+        for txt,col,span,tip in (("Edit",0,1,"Pick the layer edited in the «Selected layer» panel below."),
+                                 ("Layer",1,1,"Tick to show the layer in the preview. The number is the count of drawn objects."),
+                                 ("Copies",2,3,"Copies across × down for this layer."),
+                                 ("Print",5,1,"Include the layer in print/export independently of preview visibility."),
+                                 ("Mirror",6,1,"Mirror this layer's template (applies to every copy; no extra pair is added).")):
+            lbl=ttk.Label(inner,text=txt,foreground="#555",font=("TkDefaultFont",8))
+            lbl.grid(row=0,column=col,columnspan=span,sticky="w" if col==1 else "",padx=(6,0) if col==1 else 0)
+            _Tooltip(lbl,tip)
+        ttk.Separator(inner,orient="horizontal").grid(row=1,column=0,columnspan=7,sticky="ew",pady=(1,2))
         initial_on=set(default_on)
         art=[k for k in initial_on if k not in {"gerber:profile","gerber:drill_pth","gerber:drill_npth"}]
         initial_on=set(art or initial_on)
@@ -3240,27 +3358,27 @@ class PCBPrintApp:
             self._layer_display_to_key[display]=key
             display_values.append(display)
             text=f"{label}  ({self.doc.layer_counts.get(key,0)})"
-            row=ttk.Frame(self.layer_inner); row.pack(fill="x",pady=1)
-            ttk.Checkbutton(row,text=text,variable=v,width=22,
-                            command=self._selection_changed).pack(side="left",fill="x",expand=True,anchor="w")
+            gr=1+len(display_values)
+            ttk.Radiobutton(inner,variable=self.active_layer_var,value=display,
+                            command=self._target_layer_changed).grid(row=gr,column=0,padx=(0,2))
+            ttk.Checkbutton(inner,text=text,variable=v,
+                            command=self._selection_changed).grid(row=gr,column=1,sticky="w")
             col_v=tk.StringVar(value="1"); row_v=tk.StringVar(value="1")
             self.layer_copy_vars[key]=(col_v,row_v)
-            col_e=ttk.Entry(row,textvariable=col_v,width=3,justify="center")
-            col_e.pack(side="left",padx=(2,0))
-            ttk.Label(row,text="×").pack(side="left",padx=1)
-            row_e=ttk.Entry(row,textvariable=row_v,width=3,justify="center")
-            row_e.pack(side="left",padx=(0,4))
+            col_e=ttk.Entry(inner,textvariable=col_v,width=3,justify="center")
+            col_e.grid(row=gr,column=2,padx=(2,0))
+            ttk.Label(inner,text="×").grid(row=gr,column=3,padx=1)
+            row_e=ttk.Entry(inner,textvariable=row_v,width=3,justify="center")
+            row_e.grid(row=gr,column=4,padx=(0,6))
             for ew in (col_e,row_e):
                 ew.bind("<FocusOut>",lambda _e,k=key:self._normalize_layer_copy_inputs(k),add="+")
                 ew.bind("<Return>",lambda _e,k=key:self._normalize_layer_copy_inputs(k),add="+")
             col_v.trace_add("write",lambda *_args,k=key:self._layer_copy_var_changed(k))
             row_v.trace_add("write",lambda *_args,k=key:self._layer_copy_var_changed(k))
             pv=tk.BooleanVar(value=on); self.print_vars[key]=pv
-            ttk.Checkbutton(row,text="Print",variable=pv,width=5,
-                command=self._print_selection_changed).pack(side="left")
+            ttk.Checkbutton(inner,variable=pv,command=self._print_selection_changed).grid(row=gr,column=5,padx=4)
             mv=tk.BooleanVar(value=key in self.mirrored_layers); self.layer_mirror_vars[key]=mv
-            ttk.Checkbutton(row,text="Mirror",variable=mv,width=6,
-                command=lambda k=key:self._toggle_layer_mirror(k)).pack(side="left")
+            ttk.Checkbutton(inner,variable=mv,command=lambda k=key:self._toggle_layer_mirror(k)).grid(row=gr,column=6,padx=4)
         if hasattr(self,"transform_layer_combo"):
             self.transform_layer_combo.configure(values=display_values)
         if display_values:
@@ -4406,8 +4524,6 @@ class PCBPrintApp:
         frame_enabled=bool(self.frame_var.get())
         crosses_enabled=bool(self.crosses_var.get())
         active_key=self._active_key()
-        entry_state="normal" if active_key else "disabled"
-        self.cols_widget.configure(state=entry_state); self.rows_widget.configure(state=entry_state)
         any_multi_col=any(self._layer_copies(k)[0]>1 for k in output)
         self.mirror_alt_check.state(["!disabled"] if (not pair_on and any_multi_col) else ["disabled"])
         if active_key:
@@ -4415,7 +4531,7 @@ class PCBPrintApp:
             active_label=self.doc.layer_labels.get(active_key,active_key)
             self.grid_hint.set(
                 f"Active layer «{active_label}»: {ac} × {ar}."
-                +(" Each copy includes a mirrored pair." if pair_on else " Adjust each layer's copies in Layers or here.")
+                +(" Each copy includes a mirrored pair." if pair_on else " Set copy counts in the Copies column.")
             )
         else:
             self.grid_hint.set("Select a layer to configure its copies.")
@@ -6160,9 +6276,17 @@ class PCBPrintApp:
                 suffix="_NEG" if neg_flags=={True} else ("_MIXED" if len(neg_flags)>1 else "")
                 stem = f"{sheet_prefix}{index:02d}_{safe}{suffix}"
                 filename, duplicate = f"{stem}.pdf", 1
-                while filename.casefold() in taken:
-                    duplicate += 1
-                    filename = f"{stem}_{duplicate}.pdf"
+                while True:
+                    on_disk = (Path(folder) / filename).exists()
+                    if on_disk and self._export_overwrite is None:
+                        self._export_overwrite = messagebox.askyesno(
+                            APP_NAME, "Some PDF files with these names already exist in the folder.\n\n"
+                            "Yes — overwrite them.\nNo — keep them and save the new files with a numeric suffix.")
+                    if filename.casefold() in taken or (on_disk and not self._export_overwrite):
+                        duplicate += 1
+                        filename = f"{stem}_{duplicate}.pdf"
+                    else:
+                        break
                 taken.add(filename.casefold())
                 out = Path(folder) / filename
                 write_pdf(
@@ -6193,6 +6317,7 @@ class PCBPrintApp:
             return
         previous = self._active_sheet_page
         made = []
+        self._export_overwrite = None   # asked once, on the first name collision with an existing file
         self._suppress_preview_render = True
         try:
             for page in pages:
@@ -6200,6 +6325,7 @@ class PCBPrintApp:
                 if self._print_selected():
                     self._export_active_sheet_layers(folder, made)
         finally:
+            self._export_overwrite = None
             self._suppress_preview_render = False
             if previous in self._sheet_pages:
                 self._activate_sheet_page(previous, save_previous=True)

@@ -906,6 +906,11 @@ def parse_excellon(data: bytes, filename: str) -> GLayer:
             continue
 
         int_d, dec_d = fmt if fmt else ((3, 3) if metric else (2, 4))
+        # G90/G91 is modal and may share a line with the coordinates, including G85 slot records.
+        if "G91" in up:
+            coord_mode = "I"
+        elif "G90" in up:
+            coord_mode = "A"
         if "G85" in up:
             parts = up.split("G85")
             before = _extract_excellon_coords(parts[0]) if len(parts) == 2 else None
