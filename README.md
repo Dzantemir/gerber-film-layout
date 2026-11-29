@@ -4,7 +4,7 @@
 
 > **Check the result before making a film.** Compare the imported artwork with a trusted Gerber viewer, inspect the placement, polarity and orientation, and measure a test print. Printer drivers and hardware can affect the final size and margins.
 
-<img width="912" height="753" alt="Gerber Film Layout preview" src="https://github.com/user-attachments/assets/17681444-1494-400e-a2f7-f76fa250a47f" />
+<img width="999" height="818" alt="{08AC5FAB-0809-4D2F-869E-6531D14AB0DE}" src="https://github.com/user-attachments/assets/abedd6ac-315f-4a23-922c-73b7f9614ecd" />
 
 *The screenshot may differ from the current interface.*
 
