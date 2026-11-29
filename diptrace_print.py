@@ -1530,6 +1530,7 @@ class PCBPrintApp:
         self._build_ui()
         self.refresh_printers(silent=True)
         self._load_app_defaults()
+        self._update_document_control_state()
         if initial_file and os.path.isfile(initial_file):
             self.load_file(initial_file)
 
@@ -1825,6 +1826,7 @@ class PCBPrintApp:
                    command=lambda:self._step_zoom(1.25)).pack(side="left")
         ttk.Button(self.zoom_controls,text="Fit view",command=self.fit_view).pack(side="left",padx=(5,0))
         self._apply_zoom_controls_visibility()
+        self._document_control_roots=(layers_tab,frame_tab,sheet_tab,program_tab,actions,self.zoom_controls)
         self._bind_preview_canvas(self.canvas)
 
         self.root.bind("<Control-o>",self._shortcut_open)
@@ -2030,6 +2032,10 @@ class PCBPrintApp:
             self._measurements=list(view.get("measurements",[])); self._measure_state=None
             self._drag_state=None; self._pan_state=None
             self.doc=page.get("doc")
+            # Restore saved widget states before rebuilding layer rows/redrawing;
+            # those routines compute the appropriate per-document states.
+            if self.doc:
+                self._update_document_control_state()
             self.independent_copies_var.set(bool(page.get("independent_copies",False)))
             self.settings_key=page.get("settings_key")
             self._active_source_paths=list(page.get("source_paths",[]))
@@ -2043,6 +2049,9 @@ class PCBPrintApp:
                 self._suspend_sheet_setting_redraw=False
                 self.redraw()
                 self.file_menu.entryconfigure(self.save_settings_menu_index,state="disabled")
+                self.measure_mode_var.set(False)
+                self.canvas.configure(cursor="")
+                self._update_document_control_state()
                 page["initialized"]=True
                 return
             self.file_menu.entryconfigure(self.save_settings_menu_index,state="normal")
@@ -2283,6 +2292,60 @@ class PCBPrintApp:
         menubar.add_cascade(label="Help",menu=help_menu)
         self.root.configure(menu=menubar)
 
+    def _update_document_control_state(self):
+        """Lock document controls in an empty workspace without losing their states.
+
+        Only mutate disabled, not readonly or other ttk state flags. Per-widget
+        snapshots preserve existing contextual restrictions when a document is
+        opened again. Open, New sheet, Exit and Help remain available.
+        """
+        roots=getattr(self,"_document_control_roots",None)
+        if roots is None:
+            return  # The first empty tab is activated while the UI is built.
+        locked=getattr(self,"_document_controls_locked",False)
+        if self.doc is not None:
+            if not locked:
+                return
+            for widget,was_disabled in getattr(self,"_document_widget_states",[]):
+                try:
+                    if widget.winfo_exists():
+                        widget.state(["disabled" if was_disabled else "!disabled"])
+                except tk.TclError:
+                    pass
+            for menu,index,old_state in getattr(self,"_document_menu_states",[]):
+                try: menu.entryconfigure(index,state=old_state)
+                except tk.TclError: pass
+            self._document_widget_states=[]
+            self._document_menu_states=[]
+            self._document_controls_locked=False
+            return
+        if locked:
+            return
+        widgets=[]
+        def lock_widget(widget):
+            if isinstance(widget,(ttk.Button,ttk.Checkbutton,ttk.Radiobutton,
+                                  ttk.Entry,ttk.Combobox,ttk.Spinbox)):
+                widgets.append((widget,widget.instate(["disabled"])))
+                widget.state(["disabled"])
+            for child in widget.winfo_children():
+                lock_widget(child)
+        for root in roots:
+            lock_widget(root)
+        menu_states=[]
+        # File indices 0/1 = Open/New and last = Exit. Separators are skipped.
+        for menu,indices in ((self.file_menu,range(2,self.file_menu.index("end"))),
+                             (self.edit_menu,range(self.edit_menu.index("end")+1)),
+                             (self.view_menu,range(self.view_menu.index("end")+1))):
+            for index in indices:
+                if menu.type(index)=="separator":
+                    continue
+                old_state=menu.entrycget(index,"state")
+                menu_states.append((menu,index,old_state))
+                menu.entryconfigure(index,state="disabled")
+        self._document_widget_states=widgets
+        self._document_menu_states=menu_states
+        self._document_controls_locked=True
+
     def _show_keyboard_shortcuts(self):
         messagebox.showinfo(APP_NAME,"Keyboard shortcuts\n\n"
             "Ctrl+O — Open Gerber / ZIP / project files\n"
@@ -2301,6 +2364,8 @@ class PCBPrintApp:
             "Esc — Exit ruler mode")
 
     def _shortcut_result(self,callback,event):
+        if self.doc is None and callback not in (self.open_file,self.add_empty_sheet,self._on_close):
+            return "break"
         callback()
         return "break"
 
@@ -2324,6 +2389,8 @@ class PCBPrintApp:
         return self._shortcut_result(self.save_board_settings,event)
 
     def _shortcut_ruler(self,event):
+        if self.doc is None:
+            return "break"
         if getattr(event,"state",0)&0x0001:
             return self._shortcut_result(self.clear_measurement,event)
         self.measure_mode_var.set(not self.measure_mode_var.get())
@@ -4506,6 +4573,13 @@ class PCBPrintApp:
         if not self.doc:
             self._view_geometry=None
             self._hide_preview_scrollbars()
+            drop_hint=" or drop files here" if DND_FILES is not None else ""
+            self.canvas.create_text(max(1,self.canvas.winfo_width())/2,
+                max(1,self.canvas.winfo_height())/2,
+                text=f"Open a Gerber file or ZIP with File → Open (Ctrl+O){drop_hint}.\n"
+                     "Or create a virtual sheet with File → New (Ctrl+N).",
+                fill="#59636d",font=("Segoe UI",11),justify="center",
+                width=max(200,self.canvas.winfo_width()-40),tags=("empty_workspace_hint",))
             return
         _cols,_rows,gap,margin,paper,landscape,_fit=settings
         output=self._output_selected()
@@ -4995,6 +5069,8 @@ class PCBPrintApp:
         return "break"
 
     def _zoom_at(self,factor,x,y):
+        if self.doc is None:
+            return
         if self._raster_mode and self._raster_mode!="scene":
             self._restore_vector_preview()
         old=self._view_geometry
@@ -5994,6 +6070,8 @@ class PCBPrintApp:
                 polygon[index]=(x+dx,y+dy)
 
     def _pan_start(self,event):
+        if self.doc is None:
+            return
         self._hide_preview_tooltip()
         self._begin_raster_scene()
         self._pan_state=(event.x,event.y,self.pan_x,self.pan_y)
