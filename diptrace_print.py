@@ -7,15 +7,12 @@ Gerber parsing/export uses the Python standard library; bundled TkinterDnD2 enab
 from __future__ import annotations
 
 import math
-import heapq
 import os
 import re
 import sys
 import json
 import tempfile
 import shutil
-import textwrap
-import webbrowser
 import time
 try:
     from PIL import Image, ImageColor, ImageDraw, ImageFont, ImageTk
@@ -134,16 +131,20 @@ def parse_gerber_sources(sources, filename: str, source_format: str = "Gerber RS
 
     merged = {}
     warnings = []
+    excellon_tool_re = re.compile(r"(?:^|\n)\s*T0*\d+C[0-9.]+")
     for source_name, raw in sources:
         if not raw:
             continue
-        head = raw[:2048].decode("ascii", errors="ignore").upper()
+        head = raw.decode("ascii", errors="ignore").upper()
+        head_top = head[:16384]
         # RS-274X files need not contain X2 attributes. Detect the core
         # parameter blocks (units, format, apertures, or aperture macros),
         # including files whose first aperture definition occurs much later.
         if any(token in head for token in ("%FS", "%MO", "%ADD", "%AM", "%TF.FILEFUNCTION")):
             layer = parse_gerber(raw, source_name)
-        elif b"M48" in raw[:4096].upper() or source_name.lower().endswith((".drl", ".xln", ".exc")):
+        elif (any(tok in head_top for tok in ("M48", ";FILE_FORMAT", ";FORMAT={", "METRIC,", "INCH,"))
+              or excellon_tool_re.search(head_top)
+              or source_name.lower().endswith((".drl", ".xln", ".exc"))):
             layer = parse_excellon(raw, source_name)
         else:
             warnings.append(f"Skipped unsupported file: {source_name}")
@@ -281,17 +282,18 @@ def grid_geometry(doc: BoardDoc, cols: int, rows: int, gap: float, margin: float
     return pw,ph,scale,x0,y0,bw,bh
 
 
-def _bounds_visible_on_canvas(bounds, origin_x, origin_y, px_per_mm, canvas_w, canvas_h, pad=50):
-    minx,miny,maxx,maxy=bounds
-    left=origin_x+minx*px_per_mm
-    right=origin_x+maxx*px_per_mm
-    top=origin_y-maxy*px_per_mm
-    bottom=origin_y-miny*px_per_mm
-    return not (right < -pad or left > canvas_w+pad or
-                bottom < -pad or top > canvas_h+pad)
+def pdf_num(x):
+    s = f"{x:.4f}".rstrip("0").rstrip(".") or "0"
+    return "0" if s == "-0" else s
 
 
-def pdf_num(x): return f"{x:.4f}".rstrip("0").rstrip(".") or "0"
+def _polygon_centroid(pts):
+    if not pts:
+        return 0.0, 0.0
+    if len(pts) > 1 and pts[0] == pts[-1]:
+        pts = pts[:-1]
+    n = len(pts)
+    return sum(x for x, _ in pts) / n, sum(y for _, y in pts) / n
 
 
 def pdf_escape(s: str) -> str:
@@ -336,40 +338,51 @@ def mirror_partner(key: str, labels: dict[str, str]) -> Optional[str]:
     return None
 
 
+def layer_affine_matrix(doc: BoardDoc, key: str, transform: Optional[LayerTransform] = None,
+                        mirror_bottom: bool = True, mirror_alt: bool = False,
+                        mirror_pair: bool = False) -> tuple[float, float, float, float, float, float]:
+    """Return flattened 2D affine coefficients (a, b, tx, c, d, ty) mapping board->sheet mm."""
+    minx, miny, maxx, maxy = layer_board_bounds(doc, key)
+    cx, cy = (minx + maxx) / 2.0, (miny + maxy) / 2.0
+    tr = transform or LayerTransform()
+    bottom_reflection = bool(mirror_bottom and is_bottom_layer(key))
+    reflect_x = bool(tr.mirror_x) ^ bool(mirror_alt) ^ bottom_reflection
+    sx = -1.0 if reflect_x else 1.0
+    if abs(tr.angle_deg) > 1e-10:
+        ang = math.radians(tr.angle_deg)
+        cos_a, sin_a = math.cos(ang), math.sin(ang)
+    else:
+        cos_a, sin_a = 1.0, 0.0
+    px = -1.0 if mirror_pair else 1.0
+    a = px * cos_a * sx
+    b = -px * sin_a
+    c = sin_a * sx
+    d = cos_a
+    tx = (cx + tr.dx) - (a * cx + b * cy)
+    ty = (cy + tr.dy) - (c * cx + d * cy)
+    return a, b, tx, c, d, ty
+
+
 def transform_xy(x: float, y: float, doc: BoardDoc, key: str,
                  transforms: Optional[dict] = None,
                  mirror_bottom: bool = True, mirror_alt: bool = False,
                  mirror_pair: bool = False) -> tuple[float, float]:
     """Apply bottom/alternate reflection, then a group rotation and translation."""
-    minx, miny, maxx, maxy = layer_board_bounds(doc,key)
-    cx, cy = (minx + maxx) / 2.0, (miny + maxy) / 2.0
     tr = (transforms or {}).get((key, bool(mirror_pair)), (transforms or {}).get(key, LayerTransform()))
-    bottom_reflection=bool(mirror_bottom and is_bottom_layer(key))
-    reflect_x=(not bottom_reflection) if tr.mirror_x else (bool(mirror_alt) ^ bottom_reflection)
-    if reflect_x:
-        x = minx + maxx - x
-    if abs(tr.angle_deg) > 1e-10:
-        a = math.radians(tr.angle_deg)
-        dx, dy = x - cx, y - cy
-        x = cx + dx * math.cos(a) - dy * math.sin(a)
-        y = cy + dx * math.sin(a) + dy * math.cos(a)
-    x, y = x + tr.dx, y + tr.dy
-    if mirror_pair:
-        # The duplicate is mirrored in print space, after all layer transforms,
-        # so it can be flipped onto the original and the toner sides meet.
-        x = 2.0 * (cx + tr.dx) - x
-    return x, y
+    a, b, tx, c, d, ty = layer_affine_matrix(doc, key, tr, mirror_bottom, mirror_alt, mirror_pair)
+    return a * x + b * y + tx, c * x + d * y + ty
 
 
 def _make_preview_transform(doc: BoardDoc, key: str, transform: LayerTransform,
                             mirror_bottom: bool, mirror_alt: bool,
                             mirror_pair: bool = False):
     """Precompute the affine transform for the hot preview vertex loop."""
-    minx, miny, maxx, maxy = layer_board_bounds(doc,key)
+    minx, miny, maxx, maxy = layer_board_bounds(doc, key)
     cx, cy = (minx + maxx) / 2.0, (miny + maxy) / 2.0
     tr = transform or LayerTransform()
-    bottom_reflection=bool(mirror_bottom and is_bottom_layer(key))
-    reflect_x=(not bottom_reflection) if tr.mirror_x else (bool(mirror_alt) ^ bottom_reflection)
+    bottom_reflection = bool(mirror_bottom and is_bottom_layer(key))
+    reflect_x = bool(tr.mirror_x) ^ bool(mirror_alt) ^ bottom_reflection
+    a, b, tx, c, d, ty = layer_affine_matrix(doc, key, tr, mirror_bottom, mirror_alt, mirror_pair)
     if abs(tr.angle_deg) > 1e-10:
         angle = math.radians(tr.angle_deg)
         cosine, sine = math.cos(angle), math.sin(angle)
@@ -380,23 +393,16 @@ def _make_preview_transform(doc: BoardDoc, key: str, transform: LayerTransform,
     paired = bool(mirror_pair)
 
     def apply(x, y):
-        if reflect_x:
-            x = mirror_sum - x
-        vx, vy = x-cx, y-cy
-        rx = cx + vx*cosine - vy*sine + dx
-        ry = cy + vx*sine + vy*cosine + dy
-        if paired:
-            rx = 2.0*(cx+dx) - rx
-        return rx, ry
+        return a * x + b * y + tx, c * x + d * y + ty
 
     def undo(rx, ry):
         if paired:
-            rx = 2.0*(cx+dx) - rx
+            rx = 2.0 * (cx + dx) - rx
         rx -= dx
         ry -= dy
-        vx, vy = rx-cx, ry-cy
-        x = cx + vx*cosine + vy*sine
-        y = cy - vx*sine + vy*cosine
+        vx, vy = rx - cx, ry - cy
+        x = cx + vx * cosine + vy * sine
+        y = cy - vx * sine + vy * cosine
         if reflect_x:
             x = mirror_sum - x
         return x, y
@@ -407,9 +413,13 @@ def _make_preview_transform(doc: BoardDoc, key: str, transform: LayerTransform,
 
 def _index_preview_primitives(doc: BoardDoc) -> dict[str, list[tuple[int, Primitive]]]:
     """Build a stable per-layer index once when a document is loaded."""
-    by_layer={key:[] for key in doc.layer_labels}
-    for index,primitive in enumerate(doc.primitives):
-        by_layer.setdefault(primitive.key,[]).append((index,primitive))
+    if hasattr(doc, "_layer_art_bounds_cache"):
+        doc._layer_art_bounds_cache = {}
+    if hasattr(doc, "_layer_art_hull_cache"):
+        doc._layer_art_hull_cache = {}
+    by_layer = {key: [] for key in doc.layer_labels}
+    for index, primitive in enumerate(doc.primitives):
+        by_layer.setdefault(primitive.key, []).append((index, primitive))
     return by_layer
 
 
@@ -421,7 +431,7 @@ def profile_layer_key(doc: BoardDoc) -> str:
 
 def primary_group_key(doc: BoardDoc, selected: set[str]) -> str:
     """Pick the selected artwork layer whose transform anchors frame/crosses/background."""
-    priority=["gerber:copper_top","gerber:copper_bottom"]
+    priority = ["gerber:copper_top", "gerber:copper_bottom"]
     for key in priority:
         if key in selected:
             return key
@@ -432,11 +442,6 @@ def primary_group_key(doc: BoardDoc, selected: set[str]) -> str:
         if key in selected:
             return key
     return profile_layer_key(doc)
-
-
-def profile_primitives(doc: BoardDoc):
-    keys={"gerber:profile","outline"}
-    return [p for p in doc.primitives if p.key in keys and p.pts]
 
 
 def compute_layout_bounds(doc: BoardDoc, selected: set[str],
@@ -488,18 +493,28 @@ def compute_layout_bounds(doc: BoardDoc, selected: set[str],
     return min(xs),min(ys),max(xs),max(ys)
 
 
+def _get_grid_copy_extra(grid_transforms, key, row, col, paired=False):
+    if not grid_transforms:
+        return None
+    extra=grid_transforms.get((key,row,col,bool(paired)))
+    if extra is None and not paired:
+        extra=grid_transforms.get((key,row,col))
+    return extra
+
+
 def grid_cell_transforms(transforms,grid_transforms,selected,row,col):
     """Combine common layer transforms with per-grid-copy adjustments."""
     if not grid_transforms:
         return transforms
     result=dict(transforms or {})
     for key in selected:
-        extra=grid_transforms.get((key,row,col))
-        if extra is None:
-            continue
-        base=result.get((key,False),result.get(key,LayerTransform()))
-        result[(key,False)]=LayerTransform(base.dx+extra.dx,base.dy+extra.dy,
-                                          base.angle_deg+extra.angle_deg,base.mirror_x)
+        for paired in (False, True):
+            extra=_get_grid_copy_extra(grid_transforms,key,row,col,paired)
+            if extra is None:
+                continue
+            base=result.get((key,paired),result.get(key,LayerTransform()))
+            result[(key,paired)]=LayerTransform(base.dx+extra.dx,base.dy+extra.dy,
+                                                base.angle_deg+extra.angle_deg,base.mirror_x)
     return result
 
 
@@ -553,19 +568,27 @@ def validate_output_placement(doc,selected,transforms,mirror_bottom,negative_mas
         # Round-capped registration lines extend beyond their endpoints.
         pad=max(0.02,cross_width)/2
         bounds=[bounds[0]-pad,bounds[1]-pad,bounds[2]+pad,bounds[3]+pad]
-    # Artwork can extend beyond the nominal board profile. Include each
-    # primitive's conservative bounds, not only the board rectangle.
-    alt_values=(False,True) if mirror_alt and cols>1 else (_single_alt,)
-    for primitive in doc.primitives:
-        if primitive.key not in selected or primitive.bounds is None:
-            continue
-        px0,py0,px1,py1=primitive.bounds
-        for paired in ((False,True) if mirror_pair else (False,)):
+    # Artwork can extend beyond the nominal board profile. Checking the cached
+    # layer convex hull gives bit-for-bit identical extreme bounds in O(H) instead
+    # of iterating over every primitive in O(N).
+    alt_values = (False, True) if mirror_alt and cols > 1 else (_single_alt,)
+    for key in selected:
+        for paired in ((False, True) if mirror_pair else (False,)):
+            tr = (transforms or {}).get((key, bool(paired)), (transforms or {}).get(key, LayerTransform()))
+            if abs(tr.angle_deg % 90.0) < 1e-9:
+                ax0, ay0, ax1, ay1 = _layer_art_bounds(doc, key)
+                ext_pts = ((ax0, ay0), (ax1, ay0), (ax1, ay1), (ax0, ay1))
+            else:
+                ext_pts = _layer_art_hull(doc, key)
             for alternate in alt_values:
-                for x,y in ((px0,py0),(px1,py0),(px1,py1),(px0,py1)):
-                    xx,yy=transform_xy(x,y,doc,primitive.key,transforms,mirror_bottom,alternate,paired)
-                    bounds[0]=min(bounds[0],xx); bounds[1]=min(bounds[1],yy)
-                    bounds[2]=max(bounds[2],xx); bounds[3]=max(bounds[3],yy)
+                a, b, tx, c, d, ty = layer_affine_matrix(doc, key, tr, mirror_bottom, alternate, paired)
+                for x, y in ext_pts:
+                    xx = a * x + b * y + tx
+                    yy = c * x + d * y + ty
+                    if xx < bounds[0]: bounds[0] = xx
+                    if yy < bounds[1]: bounds[1] = yy
+                    if xx > bounds[2]: bounds[2] = xx
+                    if yy > bounds[3]: bounds[3] = yy
     ox=x0+layout_origin_shift[0]; oy=y0+layout_origin_shift[1]
     left=ox+bounds[0]*scale
     bottom=oy+bounds[1]*scale
@@ -608,6 +631,457 @@ def _tile_annotation_extents(frame_enabled, frame_width, frame_offset,
     return frame_extent,cross_extent
 
 
+@dataclass
+class TilePlacement:
+    """Exact sheet placement for one copy/mirror instance of a single layer."""
+    key: str
+    row: int
+    col: int
+    paired: bool
+    slot_dx: float
+    slot_dy: float
+    transform: LayerTransform
+    mirror_alt: bool
+    bounds: tuple[float, float, float, float]
+
+
+def _layer_art_bounds(doc: BoardDoc, key: str) -> tuple[float, float, float, float]:
+    """Cached union of board footprint and primitive bounds for one layer."""
+    cache = getattr(doc, "_layer_art_bounds_cache", None)
+    if cache is None:
+        cache = {}
+        doc._layer_art_bounds_cache = cache
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+    b = list(layer_board_bounds(doc, key))
+    for p in getattr(doc, "primitives", ()):
+        if p.key == key and p.bounds is not None:
+            px0, py0, px1, py1 = p.bounds
+            if px0 < b[0]: b[0] = px0
+            if py0 < b[1]: b[1] = py0
+            if px1 > b[2]: b[2] = px1
+            if py1 > b[3]: b[3] = py1
+    result = (b[0], b[1], b[2], b[3])
+    cache[key] = result
+    return result
+
+
+def _convex_hull(points: list[tuple[float, float]]) -> tuple[tuple[float, float], ...]:
+    """Andrew's monotone chain 2D convex hull."""
+    pts = sorted(set(points))
+    if len(pts) <= 2:
+        return tuple(pts)
+    lower = []
+    for p in pts:
+        while len(lower) >= 2:
+            o, a = lower[-2], lower[-1]
+            if (a[0] - o[0]) * (p[1] - o[1]) - (a[1] - o[1]) * (p[0] - o[0]) <= 0:
+                lower.pop()
+            else:
+                break
+        lower.append(p)
+    upper = []
+    for p in reversed(pts):
+        while len(upper) >= 2:
+            o, a = upper[-2], upper[-1]
+            if (a[0] - o[0]) * (p[1] - o[1]) - (a[1] - o[1]) * (p[0] - o[0]) <= 0:
+                upper.pop()
+            else:
+                break
+        upper.append(p)
+    return tuple(lower[:-1] + upper[:-1])
+
+
+def _layer_art_hull(doc: BoardDoc, key: str) -> tuple[tuple[float, float], ...]:
+    """Cached 2D convex hull of all primitive AABB corners + board bounds for one layer."""
+    cache = getattr(doc, "_layer_art_hull_cache", None)
+    if cache is None:
+        cache = {}
+        doc._layer_art_hull_cache = cache
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+    minx, miny, maxx, maxy = layer_board_bounds(doc, key)
+    pts = [(minx, miny), (maxx, miny), (maxx, maxy), (minx, maxy)]
+    for p in getattr(doc, "primitives", ()):
+        if p.key == key and p.bounds is not None:
+            px0, py0, px1, py1 = p.bounds
+            pts.extend(((px0, py0), (px1, py0), (px1, py1), (px0, py1)))
+    hull = _convex_hull(pts)
+    cache[key] = hull
+    return hull
+
+
+def tile_local_outer_bounds(doc: BoardDoc, key: str,
+                            angle_deg: float = 0.0, mirror_x: bool = False,
+                            mirror_bottom: bool = True, mirror_alt: bool = False,
+                            paired: bool = False,
+                            frame_enabled: bool = False, frame_width: float = 0.0,
+                            frame_offset: float = 0.0,
+                            crosses_enabled: bool = False, cross_size: float = 2.5,
+                            cross_offset: float = 2.0, cross_width: float = 0.10,
+                            include_primitives: bool = True) -> tuple[float, float, float, float]:
+    """Exact transformed outer bounds of one tile at dx=0, dy=0."""
+    tr = LayerTransform(0.0, 0.0, angle_deg, mirror_x)
+    a, b, tx, c, d, ty = layer_affine_matrix(doc, key, tr, mirror_bottom, mirror_alt, paired)
+    minx, miny, maxx, maxy = layer_board_bounds(doc, key)
+    xs = []
+    ys = []
+
+    def add_pt(x, y):
+        xs.append(a * x + b * y + tx)
+        ys.append(c * x + d * y + ty)
+
+    for x, y in ((minx, miny), (maxx, miny), (maxx, maxy), (minx, maxy)):
+        add_pt(x, y)
+    if include_primitives:
+        ax0, ay0, ax1, ay1 = _layer_art_bounds(doc, key)
+        if ax0 < minx or ay0 < miny or ax1 > maxx or ay1 > maxy:
+            for x, y in ((ax0, ay0), (ax1, ay0), (ax1, ay1), (ax0, ay1)):
+                add_pt(x, y)
+    if frame_enabled and frame_width > 0:
+        off = max(0.0, frame_offset) + max(0.0, frame_width)
+        for x, y in ((minx - off, miny - off), (maxx + off, miny - off),
+                     (maxx + off, maxy + off), (minx - off, maxy + off)):
+            add_pt(x, y)
+    if crosses_enabled:
+        off = max(0.0, cross_offset) + (
+            max(0.0, frame_offset) + max(0.0, frame_width)
+            if frame_enabled and frame_width > 0 else 0.0
+        )
+        pad = max(0.02, cross_width) / 2.0
+        for cx, cy in ((minx - off, miny - off), (maxx + off, miny - off),
+                       (minx - off, maxy + off), (maxx + off, maxy + off)):
+            for x1, y1, x2, y2 in _cross_points(cx, cy, cross_size):
+                tx1, ty1 = a * x1 + b * y1 + tx, c * x1 + d * y1 + ty
+                tx2, ty2 = a * x2 + b * y2 + tx, c * x2 + d * y2 + ty
+                xs.extend((tx1 - pad, tx1 + pad, tx2 - pad, tx2 + pad))
+                ys.extend((ty1 - pad, ty1 + pad, ty2 - pad, ty2 + pad))
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def _ordered_selected_keys(doc: BoardDoc, selected) -> list[str]:
+    selected_set = set(selected)
+    ordered = [k for k in getattr(doc, "layer_labels", {}) if k in selected_set]
+    extras = sorted(k for k in selected_set if k not in getattr(doc, "layer_labels", {}))
+    return ordered + extras
+
+
+def compute_sheet_placements(doc: BoardDoc, selected, layer_copies: Optional[dict[str, tuple[int, int]]] = None,
+                             gap: float = 5.0, margin: float = 5.0, paper: str = "A4", landscape: bool = False,
+                             mirror_bottom: bool = True, mirror_pair: bool = False, mirror_alt: bool = False,
+                             mirrored_layers: Optional[set[str]] = None,
+                             manual_transforms: Optional[dict[str, LayerTransform]] = None,
+                             mirror_transforms: Optional[dict[str, LayerTransform]] = None,
+                             grid_copy_transforms: Optional[dict] = None,
+                             independent_copies: bool = False,
+                             frame_enabled: bool = False, frame_width: float = 0.0, frame_offset: float = 0.0,
+                             crosses_enabled: bool = False, cross_size: float = 2.5,
+                             cross_offset: float = 2.0, cross_width: float = 0.10) -> list[TilePlacement]:
+    """Compute exact 1:1 sheet placements for each selected layer with per-layer copy counts and gap."""
+    ordered = _ordered_selected_keys(doc, selected)
+    if not ordered:
+        return []
+    pw, ph = PAPER_MM.get(paper, PAPER_MM["A4"])
+    if landscape:
+        pw, ph = ph, pw
+    gap = max(0.0, float(gap))
+    margin = max(0.0, float(margin))
+    avail_w = pw - 2.0 * margin
+    mirrored_layers = mirrored_layers or set()
+    manual_transforms = manual_transforms or {}
+    mirror_transforms = mirror_transforms or {}
+    grid_copy_transforms = grid_copy_transforms or {}
+    layer_copies = layer_copies or {}
+
+    def _manual_for(key, paired, row, col):
+        reg = manual_transforms.get(key, LayerTransform())
+        base = mirror_transforms.get(key, reg) if paired else reg
+        extra = _get_grid_copy_extra(grid_copy_transforms, key, row, col, paired)
+        if extra is not None:
+            return LayerTransform(base.dx + extra.dx, base.dy + extra.dy,
+                                  base.angle_deg + extra.angle_deg, base.mirror_x)
+        return base
+
+    lb_cache = {}
+    blocks = []
+    for key in ordered:
+        raw_c, raw_r = layer_copies.get(key, (1, 1))
+        cols_k = max(1, min(30, int(raw_c)))
+        rows_k = max(1, min(30, int(raw_r)))
+        mirror_x = key in mirrored_layers
+        cell_specs = {}
+        col_widths = [0.0] * cols_k
+        row_heights = [0.0] * rows_k
+        for r in range(rows_k):
+            for c in range(cols_k):
+                alt = bool(mirror_alt and (not mirror_pair) and (c % 2 == 1))
+                paired_flags = (False, True) if mirror_pair else (False,)
+                tiles = []
+                for paired in paired_flags:
+                    mtr = _manual_for(key, paired, r, c)
+                    ckey = (key, round(mtr.angle_deg, 9), mirror_x, alt, paired)
+                    lb = lb_cache.get(ckey)
+                    if lb is None:
+                        lb = tile_local_outer_bounds(
+                            doc, key, mtr.angle_deg, mirror_x, mirror_bottom, alt, paired,
+                            frame_enabled, frame_width, frame_offset,
+                            crosses_enabled, cross_size, cross_offset, cross_width)
+                        lb_cache[ckey] = lb
+                    tw = lb[2] - lb[0]
+                    th = lb[3] - lb[1]
+                    tiles.append((paired, mtr, lb, tw, th))
+                if mirror_pair:
+                    cell_w = tiles[0][3] + gap + tiles[1][3]
+                    cell_h = max(tiles[0][4], tiles[1][4])
+                else:
+                    cell_w = tiles[0][3]
+                    cell_h = tiles[0][4]
+                col_widths[c] = max(col_widths[c], cell_w)
+                row_heights[r] = max(row_heights[r], cell_h)
+                cell_specs[(r, c)] = (alt, tiles, cell_w, cell_h)
+        block_w = sum(col_widths) + max(0, cols_k - 1) * gap
+        block_h = sum(row_heights) + max(0, rows_k - 1) * gap
+        blocks.append((key, cols_k, rows_k, mirror_x, col_widths, row_heights, cell_specs, block_w, block_h))
+
+    # Shelf pack layer blocks inside avail_w with exact horizontal & vertical gap.
+    shelves = []
+    cur_items = []
+    cur_w = 0.0
+    cur_h = 0.0
+    for block in blocks:
+        bw = block[7]
+        bh = block[8]
+        if cur_items and cur_w + gap + bw > avail_w + 1e-6:
+            shelves.append((cur_items, cur_w, cur_h))
+            cur_items = [(block, 0.0)]
+            cur_w = bw
+            cur_h = bh
+        else:
+            bx = 0.0 if not cur_items else cur_w + gap
+            cur_items.append((block, bx))
+            cur_w = bx + bw
+            cur_h = max(cur_h, bh)
+    if cur_items:
+        shelves.append((cur_items, cur_w, cur_h))
+
+    total_w = max(sw for _, sw, _ in shelves)
+    total_h = sum(sh for _, _, sh in shelves) + max(0, len(shelves) - 1) * gap
+    origin_x = (pw - total_w) / 2.0
+    origin_y = (ph - total_h) / 2.0
+
+    placements = []
+    shelf_top = origin_y + total_h
+    for items, _sw, sh in shelves:
+        for block, bx in items:
+            key, cols_k, rows_k, mirror_x, col_widths, row_heights, cell_specs, _bw, _bh = block
+            block_left = origin_x + bx
+            cell_top = shelf_top
+            for r in range(rows_k):
+                rh = row_heights[r]
+                cell_bottom = cell_top - rh
+                cell_left = block_left
+                for c in range(cols_k):
+                    cw_c = col_widths[c]
+                    alt, tiles, cell_w, cell_h = cell_specs[(r, c)]
+                    x_start = cell_left + (cw_c - cell_w) / 2.0
+                    y_start = cell_bottom + (rh - cell_h) / 2.0
+                    cursor_x = x_start
+                    for paired, mtr, lb, tw, th in tiles:
+                        tile_left = cursor_x
+                        tile_bottom = y_start + (cell_h - th) / 2.0
+                        slot_dx = tile_left - lb[0]
+                        slot_dy = tile_bottom - lb[1]
+                        combined = LayerTransform(slot_dx + mtr.dx, slot_dy + mtr.dy,
+                                                  mtr.angle_deg, mirror_x)
+                        actual_bounds = (lb[0] + combined.dx, lb[1] + combined.dy,
+                                         lb[2] + combined.dx, lb[3] + combined.dy)
+                        placements.append(TilePlacement(
+                            key=key, row=r, col=c, paired=paired,
+                            slot_dx=slot_dx, slot_dy=slot_dy,
+                            transform=combined, mirror_alt=alt,
+                            bounds=actual_bounds))
+                        cursor_x += tw + gap
+                    cell_left += cw_c + gap
+                cell_top = cell_bottom - gap
+        shelf_top -= sh + gap
+    return placements
+
+
+def placements_bounds(placements: list[TilePlacement]) -> Optional[tuple[float, float, float, float]]:
+    if not placements:
+        return None
+    return (min(p.bounds[0] for p in placements), min(p.bounds[1] for p in placements),
+            max(p.bounds[2] for p in placements), max(p.bounds[3] for p in placements))
+
+
+def validate_placements(doc: BoardDoc, placements: list[TilePlacement],
+                        mirror_bottom: bool, negative_mask: bool,
+                        frame_enabled: bool, frame_width: float,
+                        crosses_enabled: bool, cross_size: float,
+                        cross_offset: float, frame_offset: float,
+                        cross_width: float, margin: float, pw: float, ph: float,
+                        exact_primitives: bool = True):
+    """Reject any placement whose board, artwork, frame, or marks exceed sheet margins."""
+    if not placements:
+        return
+    tolerance = 1e-6
+    overall = [1e30, 1e30, -1e30, -1e30]
+    lb_cache = {}
+    for pl in placements:
+        ckey = (pl.key, round(pl.transform.angle_deg, 9), pl.transform.mirror_x, pl.mirror_alt, pl.paired)
+        lb = lb_cache.get(ckey)
+        if lb is None:
+            lb = tile_local_outer_bounds(
+                doc, pl.key, pl.transform.angle_deg, pl.transform.mirror_x,
+                mirror_bottom, pl.mirror_alt, pl.paired,
+                frame_enabled, frame_width, frame_offset,
+                crosses_enabled, cross_size, cross_offset, cross_width,
+                include_primitives=not exact_primitives)
+            lb_cache[ckey] = lb
+        left = lb[0] + pl.transform.dx
+        bottom = lb[1] + pl.transform.dy
+        right = lb[2] + pl.transform.dx
+        top = lb[3] + pl.transform.dy
+        if exact_primitives:
+            if abs(pl.transform.angle_deg % 90.0) < 1e-9:
+                ax0, ay0, ax1, ay1 = _layer_art_bounds(doc, pl.key)
+                ext_pts = ((ax0, ay0), (ax1, ay0), (ax1, ay1), (ax0, ay1))
+            else:
+                ext_pts = _layer_art_hull(doc, pl.key)
+            a, b, tx, c, d, ty = layer_affine_matrix(
+                doc, pl.key, pl.transform, mirror_bottom, pl.mirror_alt, pl.paired)
+            for x, y in ext_pts:
+                xx = a * x + b * y + tx
+                yy = c * x + d * y + ty
+                if xx < left: left = xx
+                if yy < bottom: bottom = yy
+                if xx > right: right = xx
+                if yy > top: top = yy
+        if left < overall[0]: overall[0] = left
+        if bottom < overall[1]: overall[1] = bottom
+        if right > overall[2]: overall[2] = right
+        if top > overall[3]: overall[3] = top
+    if (overall[0] < margin - tolerance or overall[1] < margin - tolerance or
+            overall[2] > pw - margin + tolerance or overall[3] > ph - margin + tolerance):
+        raise ValueError("The actual template placement or its marks extend beyond "
+                         "the sheet margins. Move the template inside the page before exporting or printing "
+                         f"(bounds {overall[0]:.2f}, {overall[1]:.2f} to {overall[2]:.2f}, {overall[3]:.2f} mm).")
+
+
+def _resolve_output_jobs(doc: BoardDoc, selected: set[str], *, cols: int = 1, rows: int = 1,
+                         gap: float = 5.0, margin: float = 5.0, paper: Optional[str] = "A4",
+                         landscape: bool = False, fit: bool = False, mirror_alt: bool = False,
+                         mirror_bottom: bool = True, negative_mask: bool = False,
+                         transforms: Optional[dict] = None, frame_enabled: bool = False,
+                         frame_width: float = 0.4, frame_offset: float = 1.0,
+                         crosses_enabled: bool = False, cross_size: float = 2.5,
+                         cross_offset: float = 2.0, cross_width: float = 0.10,
+                         mirror_pair_enabled: bool = False, layout_bounds_override=None,
+                         layout_origin_shift=(0.0, 0.0), grid_transforms=None,
+                         placements: Optional[list[TilePlacement]] = None,
+                         default_scale: float = 1.0):
+    """Resolve page size (mm), draw scale, and flat tile jobs for PDF, SVG, and GDI output."""
+    transforms = transforms or {}
+    if placements is not None and paper is not None:
+        pwmm, phmm = PAPER_MM.get(paper, PAPER_MM["A4"])
+        if landscape:
+            pwmm, phmm = phmm, pwmm
+        if pwmm - 2 * margin <= 0 or phmm - 2 * margin <= 0:
+            raise ValueError("Margins exceed the paper size.")
+        validate_placements(
+            doc, placements, mirror_bottom, negative_mask,
+            frame_enabled, frame_width, crosses_enabled, cross_size, cross_offset, frame_offset,
+            cross_width, margin, pwmm, phmm, exact_primitives=True)
+        jobs = [(pl.key, pl.paired, 0.0, 0.0, 1.0, pl.mirror_alt, pl.transform) for pl in placements]
+        return pwmm, phmm, 1.0, jobs
+
+    layout_bounds = layout_bounds_override or compute_layout_bounds(
+        doc, selected, transforms, mirror_bottom, negative_mask,
+        frame_enabled, frame_width, crosses_enabled, cross_size, cross_offset, frame_offset,
+        mirror_pair_enabled)
+    lminx, lminy, lmaxx, lmaxy = layout_bounds
+    if paper is None:
+        cols = rows = 1
+        draw_scale = float(default_scale)
+        pwmm = (lmaxx - lminx) * draw_scale
+        phmm = (lmaxy - lminy) * draw_scale
+        x0mm = -lminx * draw_scale
+        y0mm = -lminy * draw_scale
+        bw = lmaxx - lminx
+        bh = lmaxy - lminy
+    else:
+        pwmm, phmm, draw_scale, x0mm, y0mm, bw, bh = grid_geometry(
+            doc, cols, rows, gap, margin, paper, landscape, fit, layout_bounds)
+        validate_output_placement(
+            doc, selected, transforms, mirror_bottom, negative_mask,
+            frame_enabled, frame_width, crosses_enabled, cross_size, cross_offset, frame_offset,
+            mirror_pair_enabled, cols, rows, gap, margin, pwmm, phmm, draw_scale,
+            x0mm, y0mm, bw, bh, layout_origin_shift, mirror_alt, cross_width, grid_transforms)
+        x0mm += layout_origin_shift[0]
+        y0mm += layout_origin_shift[1]
+
+    ordered_keys = sorted(selected)
+    paired_flags = (False, True) if mirror_pair_enabled else (False,)
+    jobs = []
+    for row in range(rows):
+        for col in range(cols):
+            ox = x0mm + col * (bw + gap) * draw_scale
+            oy = y0mm + row * (bh + gap) * draw_scale
+            mirror_copy = bool(mirror_alt and (col % 2 == 1))
+            cell_transforms = grid_cell_transforms(transforms, grid_transforms, selected, row, col)
+            for key in ordered_keys:
+                for paired in paired_flags:
+                    tr = cell_transforms.get((key, paired), cell_transforms.get(key, LayerTransform()))
+                    jobs.append((key, paired, ox, oy, draw_scale, mirror_copy, tr))
+    return pwmm, phmm, draw_scale, jobs
+
+
+def _pdf_circle_ops(ops: list[str], x: float, y: float, r: float):
+    k = 0.5522847498 * r
+    ops.extend((
+        f"{pdf_num(x + r)} {pdf_num(y)} m",
+        f"{pdf_num(x + r)} {pdf_num(y + k)} {pdf_num(x + k)} {pdf_num(y + r)} {pdf_num(x)} {pdf_num(y + r)} c",
+        f"{pdf_num(x - k)} {pdf_num(y + r)} {pdf_num(x - r)} {pdf_num(y + k)} {pdf_num(x - r)} {pdf_num(y)} c",
+        f"{pdf_num(x - r)} {pdf_num(y - k)} {pdf_num(x - k)} {pdf_num(y - r)} {pdf_num(x)} {pdf_num(y - r)} c",
+        f"{pdf_num(x + k)} {pdf_num(y - r)} {pdf_num(x + r)} {pdf_num(y - k)} {pdf_num(x + r)} {pdf_num(y)} c",
+    ))
+
+
+def _build_pdf_document(pages: list[tuple[bytes, bytes, bytes]]) -> bytes:
+    """Serialize one or more (width_pt_bytes, height_pt_bytes, content_stream) pages into PDF 1.4."""
+    objects = [b"", b""]
+    page_ids = []
+    for width_b, height_b, stream in pages:
+        content_id = len(objects) + 1
+        objects.append(b"<< /Length " + str(len(stream)).encode("ascii") + b" >>\nstream\n" + stream + b"\nendstream")
+        page_id = len(objects) + 1
+        objects.append(
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 " + width_b + b" " + height_b +
+            b"] /Resources << >> /Contents " + str(content_id).encode("ascii") + b" 0 R >>"
+        )
+        page_ids.append(page_id)
+    objects[0] = b"<< /Type /Catalog /Pages 2 0 R >>"
+    objects[1] = (
+        b"<< /Type /Pages /Kids [" + b" ".join(f"{i} 0 R".encode("ascii") for i in page_ids) +
+        b"] /Count " + str(len(page_ids)).encode("ascii") + b" >>"
+    )
+    out = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets = [0]
+    for index, obj in enumerate(objects, 1):
+        offsets.append(len(out))
+        out.extend(f"{index} 0 obj\n".encode("ascii"))
+        out.extend(obj)
+        out.extend(b"\nendobj\n")
+    xref = len(out)
+    out.extend(f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode("ascii"))
+    for offset in offsets[1:]:
+        out.extend(f"{offset:010d} 00000 n \n".encode("ascii"))
+    out.extend(f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode("ascii"))
+    return bytes(out)
+
+
 def write_pdf(doc: BoardDoc, path: str, selected: set[str], cols=1, rows=1, gap=5,
               margin=5, paper="A4", landscape=False, fit=False, mirror_alt=True,
               mirror_bottom=True, invert=False, negative_mask=False,
@@ -615,272 +1089,243 @@ def write_pdf(doc: BoardDoc, path: str, selected: set[str], cols=1, rows=1, gap=
               frame_enabled=False, frame_width=0.4, frame_offset=1.0,
               crosses_enabled=False, cross_size=2.5, cross_offset=2.0, cross_width=0.10,
               layout_bounds_override=None, mirror_pair_enabled=False,
-              layout_origin_shift=(0.0,0.0), grid_transforms=None):
-    """Write 1:1 vector PDF. negative_mask means opaque black field + clear copper artwork.
-
-    The old `invert` argument remains for compatibility, but new UI uses the
-    physically meaningful negative-mask compositor instead of painting white
-    geometry onto a white page.
-    """
+              layout_origin_shift=(0.0, 0.0), grid_transforms=None,
+              placements: Optional[list[TilePlacement]] = None):
+    """Write 1:1 vector PDF. negative_mask means opaque black field + clear copper artwork."""
     if invert and not negative_mask:
         negative_mask = True
-    transforms = transforms or {}
-    layout_bounds=layout_bounds_override or compute_layout_bounds(doc,selected,transforms,mirror_bottom,negative_mask,
-                                        frame_enabled,frame_width,crosses_enabled,cross_size,cross_offset,frame_offset,
-                                        mirror_pair_enabled)
-    pwmm,phmm,scale,x0mm,y0mm,bw,bh=grid_geometry(doc,cols,rows,gap,margin,paper,landscape,fit,layout_bounds)
-    validate_output_placement(doc,selected,transforms,mirror_bottom,negative_mask,
-        frame_enabled,frame_width,crosses_enabled,cross_size,cross_offset,frame_offset,
-        mirror_pair_enabled,cols,rows,gap,margin,pwmm,phmm,scale,x0mm,y0mm,bw,bh,layout_origin_shift,mirror_alt,cross_width,grid_transforms)
-    x0mm+=layout_origin_shift[0]; y0mm+=layout_origin_shift[1]
-    pw,ph=pwmm*MM_TO_PT,phmm*MM_TO_PT
-    sx=scale*MM_TO_PT
-    ops=["1 J 1 j"]
-    instances=[(key,paired) for key in sorted(selected)
-               for paired in ((False,True) if mirror_pair_enabled else (False,))]
-    selected_prims=[(i,p,paired) for i,p in enumerate(doc.primitives) if p.key in selected
-                    for paired in ((False,True) if mirror_pair_enabled else (False,))]
+    pwmm, phmm, scale, jobs = _resolve_output_jobs(
+        doc, selected, cols=cols, rows=rows, gap=gap, margin=margin,
+        paper=paper, landscape=landscape, fit=fit, mirror_alt=mirror_alt,
+        mirror_bottom=mirror_bottom, negative_mask=negative_mask,
+        transforms=transforms, frame_enabled=frame_enabled, frame_width=frame_width,
+        frame_offset=frame_offset, crosses_enabled=crosses_enabled,
+        cross_size=cross_size, cross_offset=cross_offset, cross_width=cross_width,
+        mirror_pair_enabled=mirror_pair_enabled,
+        layout_bounds_override=layout_bounds_override,
+        layout_origin_shift=layout_origin_shift,
+        grid_transforms=grid_transforms, placements=placements,
+    )
+    pw, ph = pwmm * MM_TO_PT, phmm * MM_TO_PT
+    sx = scale * MM_TO_PT
+    prims_by_key = {}
+    for p in doc.primitives:
+        if p.pts:
+            prims_by_key.setdefault(p.key, []).append(p)
+
+    prepared_jobs = []
+    for key, paired, ox, oy, _jscale, mirror_copy, tr in jobs:
+        a, b, tx, c, d, ty = layer_affine_matrix(doc, key, tr, mirror_bottom, mirror_copy, paired)
+        prepared_jobs.append((key, ox * MM_TO_PT, oy * MM_TO_PT, a, b, tx, c, d, ty))
+
+    ops = ["1 J 1 j"]
     if negative_mask:
-        selected_prims.sort(key=lambda ip: (0 if is_mask_artwork(ip[1].key) else 1, ip[0], ip[2]))
-    for row in range(rows):
-        for col in range(cols):
-            ox=(x0mm+col*(bw+gap)*scale)*MM_TO_PT
-            oy=(y0mm+row*(bh+gap)*scale)*MM_TO_PT
-            mirror_copy = bool(mirror_alt and (col % 2 == 1))
-            cell_transforms=grid_cell_transforms(transforms,grid_transforms,selected,row,col)
+        for key, ox_pt, oy_pt, a, b, tx, c, d, ty in prepared_jobs:
+            minx, miny, maxx, maxy = layer_board_bounds(doc, key)
+            bg = [(ox_pt + (a * x + b * y + tx) * sx, oy_pt + (c * x + d * y + ty) * sx)
+                  for x, y in ((minx, miny), (maxx, miny), (maxx, maxy), (minx, maxy))]
+            ops += ["0 g", f"{pdf_num(bg[0][0])} {pdf_num(bg[0][1])} m"]
+            for xx, yy in bg[1:]:
+                ops.append(f"{pdf_num(xx)} {pdf_num(yy)} l")
+            ops += ["h", "f"]
+        art_jobs = sorted(prepared_jobs, key=lambda item: 0 if is_mask_artwork(item[0]) else 1)
+    else:
+        art_jobs = prepared_jobs
 
-            # A negative-working dry film hardens where UV passes: copper is
-            # transparent, all non-copper board area is opaque black.
-            pkey=primary_group_key(doc,selected)
-            def map_xy(x, y, key, paired=False):
-                tx,ty=transform_xy(x,y,doc,key,cell_transforms,mirror_bottom,mirror_copy,paired)
-                return ox+tx*sx, oy+ty*sx
-
-            if negative_mask:
-                for bgkey,paired in instances:
-                    minx,miny,maxx,maxy=layer_board_bounds(doc,bgkey)
-                    bg=[map_xy(minx,miny,bgkey,paired),map_xy(maxx,miny,bgkey,paired),
-                        map_xy(maxx,maxy,bgkey,paired),map_xy(minx,maxy,bgkey,paired)]
-                    ops += ["0 g",f"{pdf_num(bg[0][0])} {pdf_num(bg[0][1])} m"]
-                    for xx,yy in bg[1:]: ops.append(f"{pdf_num(xx)} {pdf_num(yy)} l")
-                    ops += ["h","f"]
-
-            for _,p,paired in selected_prims:
-                if not p.pts: continue
-                # Profile is a real, independently printable Gerber layer. The
-                # optional registration frame is additional geometry outside it;
-                # never replace or suppress the selected Profile artwork.
-                # One shared polarity rule keeps PDF, SVG and preview identical.
-                white = primitive_is_white(p, negative_mask)
-                gray = "1" if white else "0"
-                X=Y=0.0
-                if p.kind=="circle":
-                    cx,cy=p.pts[0]; r=abs(p.pts[1][0])
-                    X,Y=map_xy(cx,cy,p.key,paired); R=abs(r*sx)
-                    k=0.5522847498*R
-                    ops += [f"{pdf_num(X+R)} {pdf_num(Y)} m",
-                            f"{pdf_num(X+R)} {pdf_num(Y+k)} {pdf_num(X+k)} {pdf_num(Y+R)} {pdf_num(X)} {pdf_num(Y+R)} c",
-                            f"{pdf_num(X-k)} {pdf_num(Y+R)} {pdf_num(X-R)} {pdf_num(Y+k)} {pdf_num(X-R)} {pdf_num(Y)} c",
-                            f"{pdf_num(X-R)} {pdf_num(Y-k)} {pdf_num(X-k)} {pdf_num(Y-R)} {pdf_num(X)} {pdf_num(Y-R)} c",
-                            f"{pdf_num(X+k)} {pdf_num(Y-R)} {pdf_num(X+R)} {pdf_num(Y-k)} {pdf_num(X+R)} {pdf_num(Y)} c"]
-                    ops.append(f"{gray} g" if p.fill else f"{gray} G {pdf_num(max(0.001,abs(p.width)*sx))} w")
-                    ops.append("f" if p.fill else "S")
-                    if p.hole_d>0:
-                        hr=p.hole_d/2*sx; hk=0.5522847498*hr
-                        hole_color="0" if gray=="1" else "1"
-                        ops += [f"{hole_color} g",f"{pdf_num(X+hr)} {pdf_num(Y)} m",
-                                f"{pdf_num(X+hr)} {pdf_num(Y+hk)} {pdf_num(X+hk)} {pdf_num(Y+hr)} {pdf_num(X)} {pdf_num(Y+hr)} c",
-                                f"{pdf_num(X-hk)} {pdf_num(Y+hr)} {pdf_num(X-hr)} {pdf_num(Y+hk)} {pdf_num(X-hr)} {pdf_num(Y)} c",
-                                f"{pdf_num(X-hr)} {pdf_num(Y-hk)} {pdf_num(X-hk)} {pdf_num(Y-hr)} {pdf_num(X)} {pdf_num(Y-hr)} c",
-                                f"{pdf_num(X+hk)} {pdf_num(Y-hr)} {pdf_num(X+hr)} {pdf_num(Y-hk)} {pdf_num(X+hr)} {pdf_num(Y)} c","f"]
-                    continue
-
-                pts=[map_xy(x,y,p.key,paired) for x,y in p.pts]
-                ops.append(f"{gray} g" if p.fill else f"{gray} G {pdf_num(max(0.001,abs(p.width)*sx))} w")
-                ops.append(f"{pdf_num(pts[0][0])} {pdf_num(pts[0][1])} m")
-                for x,y in pts[1:]: ops.append(f"{pdf_num(x)} {pdf_num(y)} l")
-                if p.kind=="polygon" or p.key=="outline" or p.key.startswith("pour:"):
-                    ops.append("h")
+    for key, ox_pt, oy_pt, a, b, tx, c, d, ty in art_jobs:
+        for p in prims_by_key.get(key, ()):
+            white = primitive_is_white(p, negative_mask)
+            gray = "1" if white else "0"
+            if p.kind == "circle":
+                cx0, cy0 = p.pts[0]
+                X = ox_pt + (a * cx0 + b * cy0 + tx) * sx
+                Y = oy_pt + (c * cx0 + d * cy0 + ty) * sx
+                R = abs(p.pts[1][0] * sx)
+                _pdf_circle_ops(ops, X, Y, R)
+                ops.append(f"{gray} g" if p.fill else f"{gray} G {pdf_num(max(0.001, abs(p.width) * sx))} w")
                 ops.append("f" if p.fill else "S")
-                if p.hole_d>0 and p.kind=="polygon":
-                    cx=sum(x for x,y in p.pts)/len(p.pts); cy=sum(y for x,y in p.pts)/len(p.pts)
-                    X,Y=map_xy(cx,cy,p.key,paired); R=p.hole_d/2*sx; k=0.5522847498*R
-                    hole_color="0" if gray=="1" else "1"
-                    ops += [f"{hole_color} g",f"{pdf_num(X+R)} {pdf_num(Y)} m",
-                            f"{pdf_num(X+R)} {pdf_num(Y+k)} {pdf_num(X+k)} {pdf_num(Y+R)} {pdf_num(X)} {pdf_num(Y+R)} c",
-                            f"{pdf_num(X-k)} {pdf_num(Y+R)} {pdf_num(X-R)} {pdf_num(Y+k)} {pdf_num(X-R)} {pdf_num(Y)} c",
-                            f"{pdf_num(X-R)} {pdf_num(Y-k)} {pdf_num(X-k)} {pdf_num(Y-R)} {pdf_num(X)} {pdf_num(Y-R)} c",
-                            f"{pdf_num(X+k)} {pdf_num(Y-R)} {pdf_num(X+R)} {pdf_num(Y-k)} {pdf_num(X+R)} {pdf_num(Y)} c","f"]
+                if p.hole_d > 0:
+                    hole_color = "0" if gray == "1" else "1"
+                    ops.append(f"{hole_color} g")
+                    _pdf_circle_ops(ops, X, Y, p.hole_d / 2.0 * sx)
+                    ops.append("f")
+                continue
+            pts = [(ox_pt + (a * x + b * y + tx) * sx, oy_pt + (c * x + d * y + ty) * sx)
+                   for x, y in p.pts]
+            ops.append(f"{gray} g" if p.fill else f"{gray} G {pdf_num(max(0.001, abs(p.width) * sx))} w")
+            ops.append(f"{pdf_num(pts[0][0])} {pdf_num(pts[0][1])} m")
+            for xx, yy in pts[1:]:
+                ops.append(f"{pdf_num(xx)} {pdf_num(yy)} l")
+            if p.kind == "polygon" or p.key == "outline" or p.key.startswith("pour:"):
+                ops.append("h")
+            ops.append("f" if p.fill else "S")
+            if p.hole_d > 0 and p.kind == "polygon":
+                hcx, hcy = _polygon_centroid(p.pts)
+                X = ox_pt + (a * hcx + b * hcy + tx) * sx
+                Y = oy_pt + (c * hcx + d * hcy + ty) * sx
+                hole_color = "0" if gray == "1" else "1"
+                ops.append(f"{hole_color} g")
+                _pdf_circle_ops(ops, X, Y, p.hole_d / 2.0 * sx)
+                ops.append("f")
 
-            # Draw registration marks around each separately placed film tile.
-            for pkey,paired in instances:
-                minx,miny,maxx,maxy=layer_board_bounds(doc,pkey)
-                if frame_enabled and frame_width>0:
-                    fw=max(0.02,frame_width*sx)
-                    fo=max(0.0,frame_offset)+max(0.0,frame_width)/2
-                    frame_pts=[map_xy(minx-fo,miny-fo,pkey,paired),
-                               map_xy(maxx+fo,miny-fo,pkey,paired),
-                               map_xy(maxx+fo,maxy+fo,pkey,paired),
-                               map_xy(minx-fo,maxy+fo,pkey,paired)]
-                    ops += ["0 G",f"{pdf_num(fw)} w",
-                            f"{pdf_num(frame_pts[0][0])} {pdf_num(frame_pts[0][1])} m"]
-                    for xx,yy in frame_pts[1:]: ops.append(f"{pdf_num(xx)} {pdf_num(yy)} l")
-                    ops += ["h","S"]
+    if frame_enabled and frame_width > 0:
+        fw_pt = max(0.02, frame_width * sx)
+        fo = max(0.0, frame_offset) + max(0.0, frame_width) / 2.0
+        ops += ["0 G", f"{pdf_num(fw_pt)} w"]
+        for key, ox_pt, oy_pt, a, b, tx, c, d, ty in prepared_jobs:
+            minx, miny, maxx, maxy = layer_board_bounds(doc, key)
+            frame_pts = [(ox_pt + (a * x + b * y + tx) * sx, oy_pt + (c * x + d * y + ty) * sx)
+                         for x, y in ((minx - fo, miny - fo), (maxx + fo, miny - fo),
+                                      (maxx + fo, maxy + fo), (minx - fo, maxy + fo))]
+            ops.append(f"{pdf_num(frame_pts[0][0])} {pdf_num(frame_pts[0][1])} m")
+            for xx, yy in frame_pts[1:]:
+                ops.append(f"{pdf_num(xx)} {pdf_num(yy)} l")
+            ops += ["h", "S"]
 
-                if crosses_enabled:
-                    off=max(0.0,cross_offset)+(max(0.0,frame_offset)+max(0.0,frame_width) if frame_enabled and frame_width>0 else 0.0)
-                    centers=[(minx-off,miny-off),(maxx+off,miny-off),
-                             (minx-off,maxy+off),(maxx+off,maxy+off)]
-                    ops += ["0 G",f"{pdf_num(max(0.02,cross_width*sx))} w"]
-                    for cx,cy in centers:
-                        for x1,y1,x2,y2 in _cross_points(cx,cy,cross_size):
-                            X1,Y1=map_xy(x1,y1,pkey,paired)
-                            X2,Y2=map_xy(x2,y2,pkey,paired)
-                            ops += [f"{pdf_num(X1)} {pdf_num(Y1)} m",f"{pdf_num(X2)} {pdf_num(Y2)} l","S"]
+    if crosses_enabled:
+        off = max(0.0, cross_offset) + (
+            max(0.0, frame_offset) + max(0.0, frame_width)
+            if frame_enabled and frame_width > 0 else 0.0
+        )
+        ops += ["0 G", f"{pdf_num(max(0.02, cross_width * sx))} w"]
+        for key, ox_pt, oy_pt, a, b, tx, c, d, ty in prepared_jobs:
+            minx, miny, maxx, maxy = layer_board_bounds(doc, key)
+            for cx, cy in ((minx - off, miny - off), (maxx + off, miny - off),
+                           (minx - off, maxy + off), (maxx + off, maxy + off)):
+                for x1, y1, x2, y2 in _cross_points(cx, cy, cross_size):
+                    X1 = ox_pt + (a * x1 + b * y1 + tx) * sx
+                    Y1 = oy_pt + (c * x1 + d * y1 + ty) * sx
+                    X2 = ox_pt + (a * x2 + b * y2 + tx) * sx
+                    Y2 = oy_pt + (c * x2 + d * y2 + ty) * sx
+                    ops += [f"{pdf_num(X1)} {pdf_num(Y1)} m", f"{pdf_num(X2)} {pdf_num(Y2)} l", "S"]
 
-    stream=("\n".join(ops)+"\n").encode("ascii")
-    objects=[]
-    def obj(data: bytes): objects.append(data); return len(objects)
-    catalog_id=obj(b""); pages_id=obj(b""); page_id=obj(b"")
-    content_id=obj(b"<< /Length "+str(len(stream)).encode()+b" >>\nstream\n"+stream+b"endstream")
-    objects[catalog_id-1]=f"<< /Type /Catalog /Pages {pages_id} 0 R >>".encode()
-    objects[pages_id-1]=f"<< /Type /Pages /Kids [{page_id} 0 R] /Count 1 >>".encode()
-    objects[page_id-1]=(f"<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 {pdf_num(pw)} {pdf_num(ph)}] /Resources << >> /Contents {content_id} 0 R >>").encode()
-    out=bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n"); offsets=[0]
-    for i,o in enumerate(objects,1):
-        offsets.append(len(out)); out.extend(f"{i} 0 obj\n".encode()); out.extend(o); out.extend(b"\nendobj\n")
-    xref=len(out); out.extend(f"xref\n0 {len(objects)+1}\n0000000000 65535 f \n".encode())
-    for off in offsets[1:]: out.extend(f"{off:010d} 00000 n \n".encode())
-    out.extend(f"trailer\n<< /Size {len(objects)+1} /Root {catalog_id} 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode())
-    Path(path).write_bytes(out)
+    stream = "\n".join(ops).encode("ascii")
+    pdf_bytes = _build_pdf_document([(pdf_num(pw).encode("ascii"), pdf_num(ph).encode("ascii"), stream)])
+    Path(path).write_bytes(pdf_bytes)
     return scale
 
 
-
-def combine_vector_pdfs(input_paths,path):
+def combine_vector_pdfs(input_paths, path):
     """Combine this application's simple vector PDFs into one multi-page PDF."""
-    import re
-    pages=[]
+    pages = []
     for source in input_paths:
-        data=Path(source).read_bytes()
-        media=re.search(rb"/MediaBox \[0 0 ([0-9.]+) ([0-9.]+)\]",data)
-        stream=re.search(rb"stream\r?\n(.*?)\r?\nendstream",data,re.S)
+        data = Path(source).read_bytes()
+        media = re.search(rb"/MediaBox \[0 0 ([0-9.]+) ([0-9.]+)\]", data)
+        stream = re.search(rb"stream\r?\n(.*?)\r?\nendstream", data, re.S)
         if not media or not stream:
             raise ValueError(f"Could not read generated PDF page: {source}")
-        pages.append((media.group(1),media.group(2),stream.group(1)))
+        pages.append((media.group(1), media.group(2), stream.group(1)))
     if not pages:
         raise ValueError("No printable pages were selected.")
-    objects=[b"",b""]
-    page_ids=[]
-    for width,height,stream in pages:
-        content_id=len(objects)+1
-        objects.append(b"<< /Length "+str(len(stream)).encode()+b" >>\nstream\n"+stream+b"\nendstream")
-        page_id=len(objects)+1
-        objects.append((b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 "+width+b" "+height+
-                        b"] /Resources << >> /Contents "+str(content_id).encode()+b" 0 R >>"))
-        page_ids.append(page_id)
-    objects[0]=b"<< /Type /Catalog /Pages 2 0 R >>"
-    objects[1]=(b"<< /Type /Pages /Kids ["+b" ".join(f"{i} 0 R".encode() for i in page_ids)+
-                b"] /Count "+str(len(page_ids)).encode()+b" >>")
-    out=bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n"); offsets=[0]
-    for index,obj in enumerate(objects,1):
-        offsets.append(len(out)); out.extend(f"{index} 0 obj\n".encode()); out.extend(obj); out.extend(b"\nendobj\n")
-    xref=len(out); out.extend(f"xref\n0 {len(objects)+1}\n0000000000 65535 f \n".encode())
-    for offset in offsets[1:]: out.extend(f"{offset:010d} 00000 n \n".encode())
-    out.extend(f"trailer\n<< /Size {len(objects)+1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode())
-    Path(path).write_bytes(out)
+    Path(path).write_bytes(_build_pdf_document(pages))
 
 
-def write_svg(doc: BoardDoc, path: str, selected: set[str], scale: float=1.0,
-              mirror_bottom: bool=True, invert: bool=False, negative_mask: bool=False,
-              transforms: Optional[dict[str, LayerTransform]]=None,
+def write_svg(doc: BoardDoc, path: str, selected: set[str], scale: float = 1.0,
+              mirror_bottom: bool = True, invert: bool = False, negative_mask: bool = False,
+              transforms: Optional[dict[str, LayerTransform]] = None,
               frame_enabled=False, frame_width=0.4, frame_offset=1.0,
               crosses_enabled=False, cross_size=2.5, cross_offset=2.0, cross_width=0.10,
               layout_bounds_override=None, mirror_pair_enabled=False,
               paper=None, landscape=False, cols=1, rows=1, gap=5.0, margin=5.0,
-              fit=False, mirror_alt=False, layout_origin_shift=(0.0,0.0),grid_transforms=None):
-    """Export a vector film or, when paper is provided, the actual sheet.
+              fit=False, mirror_alt=False, layout_origin_shift=(0.0, 0.0), grid_transforms=None,
+              placements: Optional[list[TilePlacement]] = None):
+    """Export a vector film or, when paper is provided, the actual sheet."""
+    if invert and not negative_mask:
+        negative_mask = True
+    width, height, draw_scale, jobs = _resolve_output_jobs(
+        doc, selected, cols=cols, rows=rows, gap=gap, margin=margin,
+        paper=paper, landscape=landscape, fit=fit, mirror_alt=mirror_alt,
+        mirror_bottom=mirror_bottom, negative_mask=negative_mask,
+        transforms=transforms, frame_enabled=frame_enabled, frame_width=frame_width,
+        frame_offset=frame_offset, crosses_enabled=crosses_enabled,
+        cross_size=cross_size, cross_offset=cross_offset, cross_width=cross_width,
+        mirror_pair_enabled=mirror_pair_enabled,
+        layout_bounds_override=layout_bounds_override,
+        layout_origin_shift=layout_origin_shift,
+        grid_transforms=grid_transforms, placements=placements,
+        default_scale=scale,
+    )
+    parts = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{width:.4f}mm" height="{height:.4f}mm" viewBox="0 0 {width:.4f} {height:.4f}">']
+    prims_by_key = {}
+    for p in doc.primitives:
+        if p.pts:
+            prims_by_key.setdefault(p.key, []).append(p)
 
-    The paper=None mode remains available for callers that need a tight film
-    bounding box. The GUI uses physical paper and the same layout as PDF.
-    """
-    if invert and not negative_mask: negative_mask=True
-    transforms=transforms or {}
-    layout=layout_bounds_override or compute_layout_bounds(doc,selected,transforms,mirror_bottom,negative_mask,
-        frame_enabled,frame_width,crosses_enabled,cross_size,cross_offset,frame_offset,mirror_pair_enabled)
-    lminx,lminy,lmaxx,lmaxy=layout
-    if paper is None:
-        cols=rows=1
-        draw_scale=scale
-        width=(lmaxx-lminx)*draw_scale; height=(lmaxy-lminy)*draw_scale
-        x0=-lminx*draw_scale; y0=-lminy*draw_scale
-        bw=lmaxx-lminx; bh=lmaxy-lminy
-    else:
-        width,height,draw_scale,x0,y0,bw,bh=grid_geometry(
-            doc,cols,rows,gap,margin,paper,landscape,fit,layout)
-        validate_output_placement(doc,selected,transforms,mirror_bottom,negative_mask,
-            frame_enabled,frame_width,crosses_enabled,cross_size,cross_offset,frame_offset,
-            mirror_pair_enabled,cols,rows,gap,margin,width,height,draw_scale,x0,y0,bw,bh,layout_origin_shift,mirror_alt,cross_width,grid_transforms)
-        x0+=layout_origin_shift[0]; y0+=layout_origin_shift[1]
-    parts=[f'<svg xmlns="http://www.w3.org/2000/svg" width="{width:.4f}mm" height="{height:.4f}mm" viewBox="0 0 {width:.4f} {height:.4f}">']
-    instances=[(key,paired) for key in sorted(selected)
-               for paired in ((False,True) if mirror_pair_enabled else (False,))]
-    selected_prims=[(i,p,paired) for i,p in enumerate(doc.primitives) if p.key in selected and p.pts
-                    for paired in ((False,True) if mirror_pair_enabled else (False,))]
+    prepared_jobs = []
+    for key, paired, ox, oy, _jscale, mirror_copy, tr in jobs:
+        a, b, tx, c, d, ty = layer_affine_matrix(doc, key, tr, mirror_bottom, mirror_copy, paired)
+        prepared_jobs.append((key, ox, oy, a, b, tx, c, d, ty))
+
     if negative_mask:
-        selected_prims.sort(key=lambda ip:(0 if is_mask_artwork(ip[1].key) else 1,ip[0],ip[2]))
-    for row in range(rows):
-        for col in range(cols):
-            ox=x0+col*(bw+gap)*draw_scale
-            oy=y0+row*(bh+gap)*draw_scale
-            mirror_copy=bool(mirror_alt and col%2==1)
-            cell_transforms=grid_cell_transforms(transforms,grid_transforms,selected,row,col)
-            def xy(x,y,key,paired=False):
-                tx,ty=transform_xy(x,y,doc,key,cell_transforms,mirror_bottom,mirror_copy,paired)
-                return ox+tx*draw_scale,height-(oy+ty*draw_scale)
-            if negative_mask:
-                for bgkey,paired in instances:
-                    minx,miny,maxx,maxy=layer_board_bounds(doc,bgkey)
-                    bg=[xy(minx,miny,bgkey,paired),xy(maxx,miny,bgkey,paired),
-                        xy(maxx,maxy,bgkey,paired),xy(minx,maxy,bgkey,paired)]
-                    d="M "+" L ".join(f"{x:.4f},{y:.4f}" for x,y in bg)+" Z"
-                    parts.append(f'<path d="{d}" fill="black" stroke="none"/>')
-            for _,p,paired in selected_prims:
-                white=primitive_is_white(p,negative_mask)
-                color="white" if white else "black"
-                stroke="none" if p.fill else color
-                stroke_width=max(.0001,abs(p.width)*draw_scale)
-                if p.kind=="circle":
-                    x,y=xy(p.pts[0][0],p.pts[0][1],p.key,paired)
-                    radius=abs(p.pts[1][0])*draw_scale
-                    parts.append(f'<circle cx="{x:.4f}" cy="{y:.4f}" r="{radius:.4f}" fill="{color if p.fill else "none"}" stroke="{stroke}" stroke-width="{stroke_width:.4f}"/>')
-                    if p.hole_d>0:
-                        parts.append(f'<circle cx="{x:.4f}" cy="{y:.4f}" r="{p.hole_d/2*draw_scale:.4f}" fill="{"black" if white else "white"}" stroke="none"/>')
-                    continue
-                pts=[xy(x,y,p.key,paired) for x,y in p.pts]
-                d="M "+" L ".join(f"{x:.4f},{y:.4f}" for x,y in pts)
-                if p.kind=="polygon" or p.key=="outline" or p.key.startswith("pour:"): d+=" Z"
-                parts.append(f'<path d="{d}" fill="{color if p.fill else "none"}" stroke="{stroke}" stroke-width="{stroke_width:.4f}" stroke-linecap="round" stroke-linejoin="round"/>')
-                if p.hole_d>0 and p.kind=="polygon":
-                    cx=sum(x for x,y in p.pts)/len(p.pts); cy=sum(y for x,y in p.pts)/len(p.pts)
-                    X,Y=xy(cx,cy,p.key,paired)
-                    parts.append(f'<circle cx="{X:.4f}" cy="{Y:.4f}" r="{p.hole_d/2*draw_scale:.4f}" fill="{"black" if white else "white"}" stroke="none"/>')
-            for pkey,paired in instances:
-                minx,miny,maxx,maxy=layer_board_bounds(doc,pkey)
-                if frame_enabled and frame_width>0:
-                    fo=max(0.0,frame_offset)+max(0.0,frame_width)/2
-                    frame=[xy(minx-fo,miny-fo,pkey,paired),xy(maxx+fo,miny-fo,pkey,paired),
-                           xy(maxx+fo,maxy+fo,pkey,paired),xy(minx-fo,maxy+fo,pkey,paired)]
-                    d="M "+" L ".join(f"{x:.4f},{y:.4f}" for x,y in frame)+" Z"
-                    parts.append(f'<path d="{d}" fill="none" stroke="black" stroke-width="{frame_width*draw_scale:.4f}"/>')
-                if crosses_enabled:
-                    off=max(0.0,cross_offset)+(max(0.0,frame_offset)+max(0.0,frame_width) if frame_enabled and frame_width>0 else 0.0)
-                    for cx,cy in [(minx-off,miny-off),(maxx+off,miny-off),(minx-off,maxy+off),(maxx+off,maxy+off)]:
-                        for x1,y1,x2,y2 in _cross_points(cx,cy,cross_size):
-                            X1,Y1=xy(x1,y1,pkey,paired); X2,Y2=xy(x2,y2,pkey,paired)
-                            parts.append(f'<path d="M {X1:.4f},{Y1:.4f} L {X2:.4f},{Y2:.4f}" stroke="black" stroke-width="{cross_width*draw_scale:.4f}"/>')
+        for key, ox, oy, a, b, tx, c, d, ty in prepared_jobs:
+            minx, miny, maxx, maxy = layer_board_bounds(doc, key)
+            bg = [(ox + (a * x + b * y + tx) * draw_scale,
+                   height - (oy + (c * x + d * y + ty) * draw_scale))
+                  for x, y in ((minx, miny), (maxx, miny), (maxx, maxy), (minx, maxy))]
+            d_attr = "M " + " L ".join(f"{x:.4f},{y:.4f}" for x, y in bg) + " Z"
+            parts.append(f'<path d="{d_attr}" fill="black" stroke="none"/>')
+        art_jobs = sorted(prepared_jobs, key=lambda item: 0 if is_mask_artwork(item[0]) else 1)
+    else:
+        art_jobs = prepared_jobs
+
+    for key, ox, oy, a, b, tx, c, d, ty in art_jobs:
+        for p in prims_by_key.get(key, ()):
+            white = primitive_is_white(p, negative_mask)
+            color = "white" if white else "black"
+            stroke = "none" if p.fill else color
+            stroke_width = max(.0001, abs(p.width) * draw_scale)
+            if p.kind == "circle":
+                cx0, cy0 = p.pts[0]
+                x = ox + (a * cx0 + b * cy0 + tx) * draw_scale
+                y = height - (oy + (c * cx0 + d * cy0 + ty) * draw_scale)
+                radius = abs(p.pts[1][0]) * draw_scale
+                parts.append(f'<circle cx="{x:.4f}" cy="{y:.4f}" r="{radius:.4f}" fill="{color if p.fill else "none"}" stroke="{stroke}" stroke-width="{stroke_width:.4f}"/>')
+                if p.hole_d > 0:
+                    parts.append(f'<circle cx="{x:.4f}" cy="{y:.4f}" r="{p.hole_d / 2 * draw_scale:.4f}" fill="{"black" if white else "white"}" stroke="none"/>')
+                continue
+            pts = [(ox + (a * x + b * y + tx) * draw_scale,
+                    height - (oy + (c * x + d * y + ty) * draw_scale))
+                   for x, y in p.pts]
+            d_attr = "M " + " L ".join(f"{x:.4f},{y:.4f}" for x, y in pts)
+            if p.kind == "polygon" or p.key == "outline" or p.key.startswith("pour:"):
+                d_attr += " Z"
+            parts.append(f'<path d="{d_attr}" fill="{color if p.fill else "none"}" stroke="{stroke}" stroke-width="{stroke_width:.4f}" stroke-linecap="round" stroke-linejoin="round"/>')
+            if p.hole_d > 0 and p.kind == "polygon":
+                hcx, hcy = _polygon_centroid(p.pts)
+                X = ox + (a * hcx + b * hcy + tx) * draw_scale
+                Y = height - (oy + (c * hcx + d * hcy + ty) * draw_scale)
+                parts.append(f'<circle cx="{X:.4f}" cy="{Y:.4f}" r="{p.hole_d / 2 * draw_scale:.4f}" fill="{"black" if white else "white"}" stroke="none"/>')
+
+    if frame_enabled and frame_width > 0:
+        fo = max(0.0, frame_offset) + max(0.0, frame_width) / 2.0
+        for key, ox, oy, a, b, tx, c, d, ty in prepared_jobs:
+            minx, miny, maxx, maxy = layer_board_bounds(doc, key)
+            frame = [(ox + (a * x + b * y + tx) * draw_scale,
+                      height - (oy + (c * x + d * y + ty) * draw_scale))
+                     for x, y in ((minx - fo, miny - fo), (maxx + fo, miny - fo),
+                                  (maxx + fo, maxy + fo), (minx - fo, maxy + fo))]
+            d_attr = "M " + " L ".join(f"{x:.4f},{y:.4f}" for x, y in frame) + " Z"
+            parts.append(f'<path d="{d_attr}" fill="none" stroke="black" stroke-width="{frame_width * draw_scale:.4f}"/>')
+
+    if crosses_enabled:
+        off = max(0.0, cross_offset) + (
+            max(0.0, frame_offset) + max(0.0, frame_width)
+            if frame_enabled and frame_width > 0 else 0.0
+        )
+        for key, ox, oy, a, b, tx, c, d, ty in prepared_jobs:
+            minx, miny, maxx, maxy = layer_board_bounds(doc, key)
+            for cx, cy in ((minx - off, miny - off), (maxx + off, miny - off),
+                           (minx - off, maxy + off), (maxx + off, maxy + off)):
+                for x1, y1, x2, y2 in _cross_points(cx, cy, cross_size):
+                    X1 = ox + (a * x1 + b * y1 + tx) * draw_scale
+                    Y1 = height - (oy + (c * x1 + d * y1 + ty) * draw_scale)
+                    X2 = ox + (a * x2 + b * y2 + tx) * draw_scale
+                    Y2 = height - (oy + (c * x2 + d * y2 + ty) * draw_scale)
+                    parts.append(f'<path d="M {X1:.4f},{Y1:.4f} L {X2:.4f},{Y2:.4f}" stroke="black" stroke-width="{cross_width * draw_scale:.4f}"/>')
+
     parts.append('</svg>')
-    Path(path).write_text("\n".join(parts),encoding="utf-8")
+    Path(path).write_text("\n".join(parts), encoding="utf-8")
+
 
 class PCBPrintApp:
     def __init__(self, root, initial_file=None):
@@ -890,19 +1335,13 @@ class PCBPrintApp:
         self.root.minsize(900,600)
         self.doc: Optional[BoardDoc]=None
         self.vars={}
+        self.layer_copy_vars: dict[str, tuple[object, object]] = {}
+        self.layer_copies: dict[str, tuple[int, int]] = {}
+        self._syncing_copy_vars = False
+        self._current_placements: list[TilePlacement] = []
         self.layer_transforms: dict[str, LayerTransform] = {}
         self.mirror_transforms: dict[str, LayerTransform] = {}
-        self.tile_offsets: dict[tuple[str,bool], tuple[float,float]] = {}
-        self._tile_signature = None
-        self._tile_geometry_signature = None
-        self._tile_slots = {}
-        self._tile_slot_cols = 1
-        self._tile_slot_rows = 1
-        self._tile_layout_version = 2
-        self._tile_slot_origin = (0.0, 0.0)
-        self._layout_bounds = None
-        self._layout_anchor_center = None
-        self._layout_display_shift = [0.0,0.0]
+        self._suppress_preview_render = False
         self._pending_redraw = None
         self._measurements = []
         self._measure_state = None
@@ -934,6 +1373,7 @@ class PCBPrintApp:
         self._raster_cache_after=None
         self._raster_cache_state=None
         self._raster_instance_cache={}
+        self._raster_instance_origins={}
         self._raster_instance_bounds={}
         self._raster_static_cache=None
         self._raster_instance_order=[]
@@ -989,7 +1429,7 @@ class PCBPrintApp:
         self.file_label.pack(side="left")
 
         main=ttk.Panedwindow(self.root,orient="horizontal"); main.pack(fill="both",expand=True,padx=8,pady=(0,8))
-        left_host=ttk.Frame(main,width=400); main.add(left_host,weight=0)
+        left_host=ttk.Frame(main,width=430); main.add(left_host,weight=0)
         right=ttk.Frame(main); main.add(right,weight=1)
 
         self.settings_notebook=ttk.Notebook(left_host)
@@ -1084,12 +1524,17 @@ class PCBPrintApp:
             self.file_menu.entryconfigure(self.printer_settings_menu_index,state="disabled")
         self.cols_widget=self._field(setup,"Copies across",self.cols_var)
         self.rows_widget=self._field(setup,"Copies down",self.rows_var)
+        for w in (self.cols_widget,self.rows_widget):
+            w.bind("<FocusOut>",self._normalize_active_copy_inputs,add="+")
+            w.bind("<Return>",self._normalize_active_copy_inputs,add="+")
+        ttk.Button(setup,text="Apply copies to all checked layers",
+                   command=self._apply_copies_to_all_checked).pack(fill="x",pady=(2,4))
         self._field(setup,"Tile gap (mm)",self.gap_var)
-        ttk.Label(setup,text="New slots account for frame and registration marks. Existing films stay in place when settings change; check for overlaps or use Auto-arrange.",wraplength=345,justify="left",foreground="#555").pack(fill="x",pady=(2,4))
+        ttk.Label(setup,text="Layout updates automatically for copy counts, mirrored pairs, frame, registration marks, and tile gap.",wraplength=345,justify="left",foreground="#555").pack(fill="x",pady=(2,4))
         self._field(setup,"Page margins (mm)",self.margin_var)
         self.mirror_alt_check=ttk.Checkbutton(setup,text="Mirror every other column",variable=self.mirror_alt_var,command=self.redraw)
         self.mirror_alt_check.pack(anchor="w",pady=(4,0))
-        self.grid_hint=tk.StringVar(value="The N×M grid repeats one layer.")
+        self.grid_hint=tk.StringVar(value="Each layer has its own cols × rows copy count.")
         ttk.Label(setup,textvariable=self.grid_hint,wraplength=345,justify="left",foreground="#555").pack(fill="x",pady=(2,0))
         ttk.Label(setup,text="Bottom layers are mirrored automatically. Print scale is 1:1; the app reports when a layout does not fit.",wraplength=345,justify="left",foreground="#555").pack(fill="x",pady=(3,0))
         ttk.Label(setup,textvariable=self.scale_label,font=("Segoe UI",9,"bold")).pack(anchor="w",pady=(5,0))
@@ -1106,7 +1551,9 @@ class PCBPrintApp:
         self.grid_spacing_var.trace_add("write",lambda *_:self.redraw())
         for v in [self.paper_var,self.orient_var]:
             v.trace_add("write",self._paper_setting_changed)
-        for v in [self.cols_var,self.rows_var,self.gap_var,self.margin_var]:
+        for v in [self.cols_var,self.rows_var]:
+            v.trace_add("write",self._sheet_copy_var_changed)
+        for v in [self.gap_var,self.margin_var]:
             v.trace_add("write",lambda *_:self.redraw())
 
         photo=ttk.LabelFrame(photo_tab,text="Photomask film",padding=8); photo.pack(fill="x")
@@ -1142,7 +1589,7 @@ class PCBPrintApp:
         ttk.Checkbutton(trans,text="Edit grid copies independently",
                         variable=self.independent_copies_var,
                         command=self._grid_copy_mode_changed).pack(anchor="w",pady=(2,4))
-        ttk.Label(trans,text="For one checked layer with multiple grid copies and mirrored-pair printing off: enable this, then click a copy to move or rotate it. Disable it to move the grid together.",wraplength=345,justify="left",foreground="#555").pack(fill="x",pady=(0,3))
+        ttk.Label(trans,text="When any layer has multiple copies, enable this and click a copy to move or rotate it independently. Disable it to move all copies of a layer together.",wraplength=345,justify="left",foreground="#555").pack(fill="x",pady=(0,3))
         trow=ttk.Frame(trans); trow.pack(fill="x")
         self.move_x_var=tk.StringVar(value="0")
         self.move_y_var=tk.StringVar(value="0")
@@ -1160,8 +1607,8 @@ class PCBPrintApp:
         ttk.Button(buttons,text="Apply to layer / group",command=self.apply_transform).pack(side="left",fill="x",expand=True)
         ttk.Button(buttons,text="Reset layer",command=self.reset_transform).pack(side="left",padx=(5,0))
         rotate_buttons=ttk.Frame(trans); rotate_buttons.pack(fill="x",pady=(5,0))
-        ttk.Button(rotate_buttons,text="↶ 90° left",command=lambda:self.rotate_active_90(-1)).pack(side="left",fill="x",expand=True)
-        ttk.Button(rotate_buttons,text="↷ 90° right",command=lambda:self.rotate_active_90(1)).pack(side="left",fill="x",expand=True,padx=(5,0))
+        ttk.Button(rotate_buttons,text="↶ 90° left",command=lambda:self.rotate_active_90(1)).pack(side="left",fill="x",expand=True)
+        ttk.Button(rotate_buttons,text="↷ 90° right",command=lambda:self.rotate_active_90(-1)).pack(side="left",fill="x",expand=True,padx=(5,0))
         ttk.Button(trans,text="Auto-arrange checked layers",command=self.auto_arrange_layers).pack(fill="x",pady=(5,0))
         ttk.Label(trans,text="Click or drag the original and mirrored copy independently: left-drag moves; Shift + horizontal drag rotates. When enabled, the frame is also a drag target. The buttons rotate the active copy by 90°; enter exact X/Y/angle values above.",wraplength=345,justify="left",foreground="#555").pack(fill="x",pady=(5,0))
 
@@ -1251,11 +1698,16 @@ class PCBPrintApp:
         self._last_canvas_pointer_page=getattr(self,"_active_sheet_page",None)
         return self._preview_hover(event)
 
-    def _redraw_if_active_canvas(self,canvas):
+    def _redraw_if_active_canvas(self,canvas,event=None):
+        if event is not None:
+            size=(int(getattr(event,"width",0)),int(getattr(event,"height",0)))
+            if size==getattr(canvas,"_last_configure_size",None):
+                return
+            canvas._last_configure_size=size
         if canvas is getattr(self,"canvas",None): self.redraw()
 
     def _bind_preview_canvas(self,canvas):
-        canvas.bind("<Configure>",lambda e,c=canvas:self._redraw_if_active_canvas(c))
+        canvas.bind("<Configure>",lambda e,c=canvas:self._redraw_if_active_canvas(c,e))
         canvas.bind("<Motion>",self._preview_pointer_motion)
         canvas.bind("<Leave>",lambda e:self._hide_preview_tooltip())
         canvas.bind("<MouseWheel>",self._mouse_zoom)
@@ -1360,7 +1812,7 @@ class PCBPrintApp:
             "_raster_scene_image","_raster_rendered_image","_raster_base_image",
             "_raster_scene_cache_scale","_raster_scene_transform","_raster_scene_cache",
             "_raster_scene_cache_size","_raster_scene_view_size","_raster_instance_cache",
-            "_raster_instance_bounds","_raster_static_cache","_raster_instance_order",
+            "_raster_instance_origins","_raster_instance_bounds","_raster_static_cache","_raster_instance_order",
             "_raster_rendered_transform","_raster_layer_items","_raster_measurement_photo",
             "_raster_placeholder_photo","_raster_placeholder_item","_raster_quality_refresh_pending")
         return {name:getattr(self,name,None) for name in names}
@@ -1395,7 +1847,6 @@ class PCBPrintApp:
         page["measurement_photo"]=getattr(self,"_raster_measurement_photo",None)
         page["placeholder_photo"]=getattr(self,"_raster_placeholder_photo",None)
         if self.doc:
-            page["name"]=Path(self.doc.filename).name or page["name"]
             try: self.preview_notebook.tab(page["frame"],text=page["name"])
             except Exception: pass
 
@@ -1449,8 +1900,9 @@ class PCBPrintApp:
             self.info_var.set(f"Format: {self.doc.source_format}\nBoard size: {self.doc.width:.3f} × {self.doc.height:.3f} mm\nObjects: {len(self.doc.primitives)} · layers: {len(self.doc.layer_labels)}\nUnits: {self.doc.units}")
             warning_count=len(self.doc.warnings)
             self.import_warnings_var.set(f"Import warnings: {warning_count}. Review before output." if warning_count else "")
-            restored_raster=self._restore_page_raster_state(page) if initialized else False
-            if not initialized or not restored_raster:
+            restored_raster=False if getattr(self,"_suppress_preview_render",False) else (
+                self._restore_page_raster_state(page) if initialized else False)
+            if not getattr(self,"_suppress_preview_render",False) and (not initialized or not restored_raster):
                 self.redraw()
             else:
                 self._view_geometry=page.get("view_geometry")
@@ -1544,10 +1996,17 @@ class PCBPrintApp:
             # negative-film pair inherited from application defaults.
             self.negative_var.set(False)
             self.mirror_pair_var.set(False)
-            # A copied template starts as one placed instance; the application
-            # default grid (often 2×4) is for deliberate mass imposition.
-            self.cols_var.set("1")
-            self.rows_var.set("1")
+            self._syncing_copy_vars=True
+            try:
+                self.cols_var.set("1")
+                self.rows_var.set("1")
+                for k in list(getattr(self,"layer_copies",{})):
+                    self.layer_copies[k]=(1,1)
+                    if k in self.layer_copy_vars:
+                        self.layer_copy_vars[k][0].set("1")
+                        self.layer_copy_vars[k][1].set("1")
+            finally:
+                self._syncing_copy_vars=False
 
     def _sheet_print_changed(self):
         if self._active_sheet_page is not None:
@@ -1722,7 +2181,6 @@ class PCBPrintApp:
                     from .windows_print import list_printers
                 names,default=list_printers()
             else:
-                import shutil
                 lpstat=shutil.which("lpstat")
                 if lpstat:
                     result=subprocess.run([lpstat,"-a"],capture_output=True,text=True,timeout=8)
@@ -1849,20 +2307,21 @@ class PCBPrintApp:
             old_transforms=dict(self.layer_transforms)
             old_mirror_transforms=dict(self.mirror_transforms)
             old_mirrored=set(self.mirrored_layers)
+            old_copies=dict(getattr(self,"layer_copies",{}))
             self.doc=merged
             self._removed_source_layers.difference_update(added.layer_labels)
             self._active_source_paths.extend(paths)
             page["doc"]=merged
             self._preview_primitives_by_layer=_index_preview_primitives(merged)
-            self._rebuild_layers()
+            self._rebuild_layers(redraw=False)
             for key,var in self.vars.items(): var.set(key in old_selected or key in added.default_on)
             for key,var in self.print_vars.items(): var.set(key in old_print or key in added.default_on)
             self.layer_transforms.update({k:v for k,v in old_transforms.items() if k in self.layer_transforms})
             self.mirror_transforms.update({k:v for k,v in old_mirror_transforms.items() if k in self.doc.layer_labels})
             self.mirrored_layers=old_mirrored.intersection(self.doc.layer_labels)
             for key,var in self.layer_mirror_vars.items(): var.set(key in self.mirrored_layers)
-            self._tile_signature=None
-            self._tile_geometry_signature=None
+            self._restore_layer_copies(old_copies)
+            self._sync_active_copy_fields()
             self.redraw()
             self.save_board_settings(silent=True)
             page["name"]=f"{Path(current.filename).stem} + {len(paths)} layer(s)"
@@ -1879,17 +2338,31 @@ class PCBPrintApp:
         for key,label in added.layer_labels.items():
             labels.setdefault(key,label)
             counts[key]=counts.get(key,0)+added.layer_counts.get(key,0)
-        return BoardDoc(current.filename,current.units,
+        virtual=current.source_format=="Virtual sheet"
+        bounds=(tuple(current.board_bounds) if virtual else
             (min(current.board_bounds[0],added.board_bounds[0]),
              min(current.board_bounds[1],added.board_bounds[1]),
              max(current.board_bounds[2],added.board_bounds[2]),
-             max(current.board_bounds[3],added.board_bounds[3])),
+             max(current.board_bounds[3],added.board_bounds[3])))
+        footprints={}
+        for key in labels:
+            candidates=[]
+            if key in current.layer_labels: candidates.append(layer_board_bounds(current,key))
+            if key in added.layer_labels: candidates.append(layer_board_bounds(added,key))
+            if candidates:
+                footprints[key]=(min(b[0] for b in candidates),min(b[1] for b in candidates),
+                                 max(b[2] for b in candidates),max(b[3] for b in candidates))
+        result=BoardDoc(current.filename,current.units,bounds,
             list(current.primitives)+list(added.primitives),labels,counts,
-            list(current.warnings)+list(added.warnings),source_format or
-            f"{current.source_format} + {added.source_format}",
-            set(current.default_on)|set(added.default_on),
-            {**(getattr(current,"layer_bounds",None) or {}),
-             **(getattr(added,"layer_bounds",None) or {})})
+            list(current.warnings)+list(added.warnings),
+            "Virtual sheet" if virtual else (source_format or f"{current.source_format} + {added.source_format}"),
+            set(current.default_on)|set(added.default_on),footprints)
+        for attr in ("_repeat_layout_bounds","_grid_copy_transforms","_active_grid_copy",
+                     "_placement_slots","_placement_slot_geometry"):
+            if hasattr(current,attr):
+                val=getattr(current,attr)
+                setattr(result,attr,dict(val) if isinstance(val,dict) else val)
+        return result
 
     @staticmethod
     def _restore_sheet_template_edits(doc,saved):
@@ -1987,7 +2460,7 @@ class PCBPrintApp:
             base=Path.home()/"Library"/"Application Support"
         else:
             base=Path(os.environ.get("XDG_CONFIG_HOME",str(Path.home()/".config")))
-        return base/"PCB_Print"/"settings.json"
+        return base/"PCB_Print_Test_Modification"/"settings.json"
 
     @staticmethod
     def _raster_quality_multiplier(value):
@@ -1999,7 +2472,7 @@ class PCBPrintApp:
 
     def _factory_app_defaults(self):
         return {
-            "paper":"A4", "orientation":"Portrait", "cols":"2", "rows":"4",
+            "paper":"A4", "orientation":"Portrait", "cols":"1", "rows":"1",
             "gap":"5", "margin":"5", "printer_name":"",
             "mirror_pair":True, "negative":False, "frame":True,
             "frame_width":"0.25", "frame_offset":"1.0", "crosses":True,
@@ -2007,23 +2480,45 @@ class PCBPrintApp:
             "sync_pair":False, "drag_group":False,
             "grid_visible":False, "grid_spacing":"5", "grid_snap":False,
             "show_layer_tooltip":True, "show_zoom_controls":True,
-            "raster_quality":"3×",
+            "raster_quality":"3×", "layer_copies_schema":2,
         }
 
     def _apply_app_defaults(self,data,redraw=True):
+        use_saved_copies=int(data.get("layer_copies_schema",1))>=2
         scalar={"paper":self.paper_var,"orientation":self.orient_var,
-                "cols":self.cols_var,"rows":self.rows_var,"gap":self.gap_var,
-                "margin":self.margin_var,"frame_width":self.frame_width_var,
+                "gap":self.gap_var,"margin":self.margin_var,"frame_width":self.frame_width_var,
                 "frame_offset":self.frame_offset_var,"cross_size":self.cross_size_var,
                 "grid_spacing":self.grid_spacing_var,
                 "cross_offset":self.cross_offset_var,"cross_width":self.cross_width_var}
-        for name,var in scalar.items():
-            if name in data:
-                value=str(data[name])
-                if name=="orientation":
-                    value={"\u041a\u043d\u0438\u0436\u043d\u0430\u044f":"Portrait",
-                           "\u0410\u043b\u044c\u0431\u043e\u043c\u043d\u0430\u044f":"Landscape"}.get(value,value)
-                var.set(value)
+        self._syncing_copy_vars=True
+        try:
+            for name,var in scalar.items():
+                if name in data:
+                    value=str(data[name])
+                    if name=="orientation":
+                        value={"\u041a\u043d\u0438\u0436\u043d\u0430\u044f":"Portrait",
+                               "\u0410\u043b\u044c\u0431\u043e\u043c\u043d\u0430\u044f":"Landscape"}.get(value,value)
+                    var.set(value)
+            if use_saved_copies:
+                try:
+                    dc=max(1,min(30,int(data.get("cols","1"))))
+                    dr=max(1,min(30,int(data.get("rows","1"))))
+                except (TypeError,ValueError):
+                    dc,dr=1,1
+            else:
+                dc,dr=1,1
+            self.cols_var.set(str(dc))
+            self.rows_var.set(str(dr))
+            if getattr(self,"doc",None) and getattr(self,"layer_copies",None) is not None:
+                active=self._active_key()
+                for key in list(self.layer_copies):
+                    val=(dc,dr) if (use_saved_copies and key==active) else (1,1)
+                    self.layer_copies[key]=val
+                    if key in self.layer_copy_vars:
+                        self.layer_copy_vars[key][0].set(str(val[0]))
+                        self.layer_copy_vars[key][1].set(str(val[1]))
+        finally:
+            self._syncing_copy_vars=False
         quality=self._raster_quality_multiplier(data.get("raster_quality", "3×"))
         if hasattr(self,"raster_quality_var"):
             self.raster_quality_var.set(f"{int(quality)}×")
@@ -2134,6 +2629,7 @@ class PCBPrintApp:
             "show_layer_tooltip":bool(self.show_layer_tooltip_var.get()),
             "show_zoom_controls":bool(self.show_zoom_controls_var.get()),
             "raster_quality":self.raster_quality_var.get(),
+            "layer_copies_schema":2,
         }
         try:
             path=self._settings_store_path()
@@ -2201,11 +2697,15 @@ class PCBPrintApp:
 
     def _collect_board_settings(self):
         return {
-            "schema_version":7,
+            "schema_version":9,
+            "placement_slots":[{"key":key,"row":r,"col":c,"paired":paired,"x":xy[0],"y":xy[1]}
+                for (key,r,c,paired),xy in getattr(self.doc,"_placement_slots",{}).items()],
+            "placement_slot_geometry":list(getattr(self.doc,"_placement_slot_geometry",())) if getattr(self.doc,"_placement_slot_geometry",None) else None,
             "paper":self.paper_var.get(), "orientation":self.orient_var.get(),
             "cols":self.cols_var.get(), "rows":self.rows_var.get(),
+            "layer_copies":{k:[int(v[0]),int(v[1])] for k,v in getattr(self,"layer_copies",{}).items()},
             "gap":self.gap_var.get(), "margin":self.margin_var.get(),
-            "fit":False, "mirror_alt":False, "mirror_bottom":True,
+            "fit":False, "mirror_alt":bool(self.mirror_alt_var.get()), "mirror_bottom":True,
             "printer_name":self.printer_var.get(),
             "sheet_print":bool(self.sheet_print_var.get()),
             "additional_sources":[p for p in getattr(self,"_active_source_paths",[])
@@ -2214,8 +2714,10 @@ class PCBPrintApp:
             "removed_source_layers":sorted(getattr(self,"_removed_source_layers",set())),
             "mirror_pair":bool(self.mirror_pair_var.get()),
             "independent_grid_copies":bool(getattr(self,"independent_copies_var",None) and self.independent_copies_var.get()),
-            "grid_copy_transforms":[{"key":key,"row":row,"col":col,"dx":tr.dx,"dy":tr.dy,"angle":tr.angle_deg}
-                for (key,row,col),tr in getattr(self.doc,"_grid_copy_transforms",{}).items()],
+            "grid_copy_transforms":[
+                {"key":k[0],"row":k[1],"col":k[2],"paired":bool(k[3]) if len(k)>3 else False,
+                 "dx":tr.dx,"dy":tr.dy,"angle":tr.angle_deg}
+                for k,tr in getattr(self.doc,"_grid_copy_transforms",{}).items()],
             "active_grid_copy":list(getattr(self.doc,"_active_grid_copy",(0,0))),
             "negative":bool(self.negative_var.get()), "frame":bool(self.frame_var.get()),
             "frame_width":self.frame_width_var.get(), "frame_offset":self.frame_offset_var.get(),
@@ -2234,17 +2736,6 @@ class PCBPrintApp:
                           for k,v in self.layer_transforms.items()},
             "mirror_transforms":{k:{"dx":v.dx,"dy":v.dy,"angle":v.angle_deg}
                                  for k,v in self.mirror_transforms.items()},
-            "tile_offsets":{f"{key}::{int(paired)}":[xy[0],xy[1]]
-                            for (key,paired),xy in getattr(self,"tile_offsets",{}).items()},
-            "tile_slots":{f"{key}::{int(paired)}":slot
-                          for (key,paired),slot in getattr(self,"_tile_slots",{}).items()},
-            "tile_slot_cols":getattr(self,"_tile_slot_cols",1),
-            "tile_slot_rows":getattr(self,"_tile_slot_rows",1),
-            "tile_layout_version":getattr(self,"_tile_layout_version",2),
-            "tile_slot_origin":list(getattr(self,"_tile_slot_origin",(0.0,0.0))),
-            "layout_display_shift":list(getattr(self,"_layout_display_shift",(0.0,0.0))),
-            "repeat_layout_bounds":[{"key":key,"cols":cols,"rows":rows,"bounds":list(bounds)}
-                for (key,cols,rows),bounds in getattr(self.doc,"_repeat_layout_bounds",{}).items()],
         }
 
     def save_board_settings(self, silent=False):
@@ -2274,45 +2765,71 @@ class PCBPrintApp:
             store=json.loads(path.read_text(encoding="utf-8"))
             data=store.get("boards",{}).get(self.settings_key)
             if not isinstance(data,dict): return False
-            scalar={"paper":self.paper_var,"orientation":self.orient_var,
-                    "cols":self.cols_var,"rows":self.rows_var,"gap":self.gap_var,
-                    "margin":self.margin_var,"frame_width":self.frame_width_var,
-                    "frame_offset":self.frame_offset_var,"cross_size":self.cross_size_var,
-                    "grid_spacing":self.grid_spacing_var,
-                    "cross_offset":self.cross_offset_var,"cross_width":self.cross_width_var}
-            for name,var in scalar.items():
-                if name in data:
-                    value=str(data[name])
-                    if name=="orientation":
-                        value={"\u041a\u043d\u0438\u0436\u043d\u0430\u044f":"Portrait",
-                               "\u0410\u043b\u044c\u0431\u043e\u043c\u043d\u0430\u044f":"Landscape"}.get(value,value)
-                    var.set(value)
-            if "printer_name" in data:
-                printer=data.get("printer_name","")
-                self.printer_var.set(printer if printer in self.printer_names else "")
-            self.sheet_print_var.set(bool(data.get("sheet_print",True)))
-            self._removed_source_layers=set(data.get("removed_source_layers",[]))
-            boolean={"mirror_pair":self.mirror_pair_var,
-                     "negative":self.negative_var,"frame":self.frame_var,
-                     "crosses":self.crosses_var,"sync_pair":self.sync_pair_var,
-                     "drag_group":self.drag_group_var,"grid_visible":self.grid_visible_var,
-                     "grid_snap":self.grid_snap_var}
-            for name,var in boolean.items():
-                if name in data and (name!="mirror_pair" or self.gerber_mode): var.set(bool(data[name]))
-            # Printing stays physically 1:1; bottom artwork is always mirrored for film output.
-            self.fit_var.set(False); self.mirror_alt_var.set(False); self.mirror_bottom_var.set(True)
-            if int(data.get("schema_version",1))<2:
-                self.sync_pair_var.set(False)
-            selected=set(data.get("selected_layers",[]))
-            for key,var in self.vars.items(): var.set(key in selected)
-            print_selected=set(data.get("print_layers",data.get("selected_layers",[])))
-            for key,var in self.print_vars.items(): var.set(key in print_selected)
-            self.mirrored_layers=set(data.get("mirror_layers",[])).intersection(self.doc.layer_labels)
-            for key,var in self.layer_mirror_vars.items(): var.set(key in self.mirrored_layers)
-            active=data.get("active_key")
-            if active not in self.doc.layer_labels: active=next(iter(self.doc.layer_labels),None)
-            display=next((d for d,k in self._layer_display_to_key.items() if k==active),None)
-            if display: self.active_layer_var.set(display)
+            self._syncing_copy_vars=True
+            try:
+                scalar={"paper":self.paper_var,"orientation":self.orient_var,
+                        "cols":self.cols_var,"rows":self.rows_var,"gap":self.gap_var,
+                        "margin":self.margin_var,"frame_width":self.frame_width_var,
+                        "frame_offset":self.frame_offset_var,"cross_size":self.cross_size_var,
+                        "grid_spacing":self.grid_spacing_var,
+                        "cross_offset":self.cross_offset_var,"cross_width":self.cross_width_var}
+                for name,var in scalar.items():
+                    if name in data:
+                        value=str(data[name])
+                        if name=="orientation":
+                            value={"\u041a\u043d\u0438\u0436\u043d\u0430\u044f":"Portrait",
+                                   "\u0410\u043b\u044c\u0431\u043e\u043c\u043d\u0430\u044f":"Landscape"}.get(value,value)
+                        var.set(value)
+                if "printer_name" in data:
+                    printer=data.get("printer_name","")
+                    self.printer_var.set(printer if printer in self.printer_names else "")
+                self.sheet_print_var.set(bool(data.get("sheet_print",True)))
+                self._removed_source_layers=set(data.get("removed_source_layers",[]))
+                boolean={"mirror_pair":self.mirror_pair_var,
+                         "negative":self.negative_var,"frame":self.frame_var,
+                         "crosses":self.crosses_var,"sync_pair":self.sync_pair_var,
+                         "drag_group":self.drag_group_var,"grid_visible":self.grid_visible_var,
+                         "grid_snap":self.grid_snap_var}
+                for name,var in boolean.items():
+                    if name in data and (name!="mirror_pair" or self.gerber_mode): var.set(bool(data[name]))
+                # Printing stays physically 1:1; bottom artwork is always mirrored for film output.
+                self.fit_var.set(False)
+                self.mirror_alt_var.set(bool(data.get("mirror_alt",False)))
+                self.mirror_bottom_var.set(True)
+                if int(data.get("schema_version",1))<2:
+                    self.sync_pair_var.set(False)
+                selected=set(data.get("selected_layers",[]))
+                for key,var in self.vars.items(): var.set(key in selected)
+                print_selected=set(data.get("print_layers",data.get("selected_layers",[])))
+                for key,var in self.print_vars.items(): var.set(key in print_selected)
+                self.mirrored_layers=set(data.get("mirror_layers",[])).intersection(self.doc.layer_labels)
+                for key,var in self.layer_mirror_vars.items(): var.set(key in self.mirrored_layers)
+                active=data.get("active_key")
+                if active not in self.doc.layer_labels: active=next(iter(self.doc.layer_labels),None)
+                display=next((d for d,k in self._layer_display_to_key.items() if k==active),None)
+                if display: self.active_layer_var.set(display)
+                restored_copies={k:(1,1) for k in self.doc.layer_labels}
+                raw_copies=data.get("layer_copies")
+                if isinstance(raw_copies,dict):
+                    for key,pair in raw_copies.items():
+                        if key in restored_copies and isinstance(pair,(list,tuple)) and len(pair)>=2:
+                            try:
+                                restored_copies[key]=(max(1,min(30,int(pair[0]))),max(1,min(30,int(pair[1]))))
+                            except (TypeError,ValueError):
+                                pass
+                elif not bool(data.get("mirror_pair",True)) and len(selected)==1:
+                    only_key=next(iter(selected))
+                    if only_key in restored_copies:
+                        try:
+                            restored_copies[only_key]=(
+                                max(1,min(30,int(data.get("cols",1)))),
+                                max(1,min(30,int(data.get("rows",1))))
+                            )
+                        except (TypeError,ValueError):
+                            pass
+                self._restore_layer_copies(restored_copies)
+            finally:
+                self._syncing_copy_vars=False
             transforms={k:LayerTransform() for k in self.doc.layer_labels}
             for key,value in data.get("transforms",{}).items():
                 if key in transforms and isinstance(value,dict):
@@ -2331,9 +2848,10 @@ class PCBPrintApp:
             for item in data.get("grid_copy_transforms",[]):
                 try:
                     key=item["key"]; row=int(item["row"]); col=int(item["col"])
+                    paired=bool(item.get("paired",False))
                     dx=float(item["dx"]);dy=float(item["dy"]);angle=float(item["angle"])
                     if key in self.doc.layer_labels and 0<=row<30 and 0<=col<30 and all(math.isfinite(v) for v in (dx,dy,angle)):
-                        copies[(key,row,col)]=LayerTransform(dx,dy,angle)
+                        copies[(key,row,col,paired)]=LayerTransform(dx,dy,angle)
                 except (KeyError,ValueError,TypeError):
                     continue
             self.doc._grid_copy_transforms=copies
@@ -2343,41 +2861,18 @@ class PCBPrintApp:
                 self.doc._active_grid_copy=(row,col) if 0<=row<30 and 0<=col<30 else (0,0)
             except (TypeError,ValueError,IndexError):
                 self.doc._active_grid_copy=(0,0)
-            self._tile_signature=None; self._tile_geometry_signature=None
-            def _decode_tile_map(raw, cast_value):
-                result={}
-                if isinstance(raw,dict):
-                    for name,value in raw.items():
-                        try:
-                            key,paired=name.rsplit("::",1)
-                            if key in self.doc.layer_labels:
-                                result[(key,bool(int(paired)))]=cast_value(value)
-                        except (ValueError,TypeError,IndexError):
-                            continue
-                return result
-            self.tile_offsets=_decode_tile_map(data.get("tile_offsets",{}),
-                lambda value:(float(value[0]),float(value[1])))
-            self._tile_slots=_decode_tile_map(data.get("tile_slots",{}),int)
-            self._tile_slot_cols=max(1,int(data.get("tile_slot_cols",1)))
-            self._tile_slot_rows=max(1,int(data.get("tile_slot_rows",1)))
-            self._tile_layout_version=int(data.get("tile_layout_version",1))
-            origin=data.get("tile_slot_origin",[0.0,0.0])
-            self._tile_slot_origin=(float(origin[0]),float(origin[1])) if len(origin)>=2 else (0.0,0.0)
-            self._restore_tile_slots=bool(self.tile_offsets and self._tile_slots)
-            self._layout_bounds=None
-            self._layout_anchor_center=None
-            repeat={}
-            for item in data.get("repeat_layout_bounds",[]):
+            slots={}
+            for item in data.get("placement_slots",[]):
                 try:
-                    key=item["key"]; cols=int(item["cols"]); rows=int(item["rows"])
-                    bounds=tuple(float(v) for v in item["bounds"])
-                    if key in self.doc.layer_labels and 1<=cols<=30 and 1<=rows<=30 and len(bounds)==4 and bounds[2]>bounds[0] and bounds[3]>bounds[1] and all(math.isfinite(v) for v in bounds):
-                        repeat[(key,cols,rows)]=bounds
-                except (ValueError,KeyError,TypeError):
+                    key=item["key"]; row=int(item["row"]); col=int(item["col"])
+                    x=float(item["x"]); y=float(item["y"])
+                    if key in self.doc.layer_labels and 0<=row<30 and 0<=col<30 and math.isfinite(x) and math.isfinite(y):
+                        slots[(key,row,col,bool(item["paired"]))]=(x,y)
+                except (KeyError,TypeError,ValueError):
                     continue
-            self.doc._repeat_layout_bounds=repeat
-            saved_shift=data.get("layout_display_shift",[0.0,0.0])
-            self._layout_display_shift=[float(saved_shift[0]),float(saved_shift[1])] if len(saved_shift)>=2 else [0.0,0.0]
+            self.doc._placement_slots=slots
+            geom=data.get("placement_slot_geometry")
+            self.doc._placement_slot_geometry=tuple(geom) if isinstance(geom,list) and len(geom)==4 else None
             self._active_layer_changed(redraw=redraw)
             return True
         except FileNotFoundError:
@@ -2394,17 +2889,19 @@ class PCBPrintApp:
         cell=self._active_grid_cell()
         bottom=bool(self.mirror_bottom_var.get() and is_bottom_layer(key))
         manual=bool(key in self.mirrored_layers)
-        alternate=bool(cell is not None and self.mirror_alt_var.get() and cell[1]%2)
-        effective_mirror=(not bottom) if manual else (bottom ^ alternate)
+        paired=bool(self.active_mirror_copy_var.get() and self.mirror_pair_var.get())
+        alternate=bool(cell is not None and self.mirror_alt_var.get() and not self.mirror_pair_var.get() and cell[1]%2)
+        effective_mirror=bool(manual) ^ bool(paired) ^ bool(alternate) ^ bool(bottom)
         self._template_clipboard={
             "label":self.doc.layer_labels.get(key,key),
             "primitives":[replace(p,pts=list(p.pts)) for p in self.doc.primitives if p.key==key],
             "bounds":layer_board_bounds(self.doc,key),
-            "transform":self._manual_transform(key,False,cell),
+            "transform":self._manual_transform(key,paired,cell),
             # Preserve the effective orientation, including automatic Bottom
             # reflection: the copied template key itself has no Bottom role.
             "mirrored":effective_mirror,
             "print":self.print_vars[key].get() if key in self.print_vars else True,
+            "copies":self._layer_copies(key),
             # Warnings are project-wide, so keep them conservatively on any copy.
             "warnings":list(self.doc.warnings),
         }
@@ -2436,6 +2933,9 @@ class PCBPrintApp:
         selected=self._selected(); selected.discard(key)
         print_selected=self._print_selected(); print_selected.discard(key)
         old_transforms=dict(self.layer_transforms); old_mirrored=set(self.mirrored_layers)
+        old_mirror_transforms=dict(self.mirror_transforms)
+        old_copies=dict(self.layer_copies)
+        old_copies.pop(key,None)
         self.doc.layer_counts.pop(key,None)
         getattr(self.doc,"layer_bounds",{}).pop(key,None)
         self.doc.primitives=[p for p in self.doc.primitives if p.key!=key]
@@ -2443,15 +2943,21 @@ class PCBPrintApp:
         if not key.startswith("template:"):
             self._removed_source_layers.add(key)
         self.layer_transforms.pop(key,None); self.mirror_transforms.pop(key,None)
-        self.mirrored_layers.discard(key); self.tile_offsets={k:v for k,v in self.tile_offsets.items() if k[0]!=key}
+        self.layer_copies.pop(key,None); self.layer_copy_vars.pop(key,None)
+        if getattr(self.doc,"_grid_copy_transforms",None):
+            self.doc._grid_copy_transforms={k:v for k,v in self.doc._grid_copy_transforms.items() if k[0]!=key}
+        self.mirrored_layers.discard(key)
+        if getattr(self.doc,"_placement_slots",None):
+            self.doc._placement_slots={k:v for k,v in self.doc._placement_slots.items() if k[0]!=key}
         self._preview_primitives_by_layer=_index_preview_primitives(self.doc)
-        self._rebuild_layers()
+        self._rebuild_layers(redraw=False)
         for layer,var in self.vars.items(): var.set(layer in selected)
         for layer,var in self.print_vars.items(): var.set(layer in print_selected)
         self.layer_transforms.update({k:v for k,v in old_transforms.items() if k in self.doc.layer_labels})
+        self.mirror_transforms={k:v for k,v in old_mirror_transforms.items() if k in self.doc.layer_labels}
         self.mirrored_layers=old_mirrored.intersection(self.doc.layer_labels)
         for layer,var in self.layer_mirror_vars.items(): var.set(layer in self.mirrored_layers)
-        self._tile_signature=None; self._tile_geometry_signature=None
+        self._restore_layer_copies(old_copies)
         self._active_sheet_page["doc"]=self.doc
         self.redraw(); self.save_board_settings(silent=True)
         self.status_var.set(f"Removed template: {label}")
@@ -2477,6 +2983,8 @@ class PCBPrintApp:
         dx=target_center[0]-source_center[0]; dy=target_center[1]-source_center[1]
         old_selected=self._selected(); old_print=self._print_selected()
         old_transforms=dict(self.layer_transforms); old_mirrored=set(self.mirrored_layers)
+        old_mirror_transforms=dict(self.mirror_transforms)
+        old_copies=dict(self.layer_copies)
         # Circle pts are [(center_x, center_y), (radius, 0)]: the second
         # tuple is a radius descriptor, not a point in board coordinates.
         # Translating it made flashes enormous in both preview and vector output.
@@ -2496,22 +3004,25 @@ class PCBPrintApp:
             self.doc.layer_bounds={}
         self.doc.layer_bounds[key]=(old_bounds[0]+dx,old_bounds[1]+dy,
                                     old_bounds[2]+dx,old_bounds[3]+dy)
-        self.doc.layer_labels[key]=f"{clip['label']} (copy)"
+        label=clip['label']
+        self.doc.layer_labels[key]=label if label.endswith(" (copy)") else f"{label} (copy)"
         self.doc.layer_counts[key]=len(cloned)
         self.doc.default_on.add(key)
         self._preview_primitives_by_layer=_index_preview_primitives(self.doc)
-        self._rebuild_layers()
+        self._rebuild_layers(redraw=False)
         for layer,var in self.vars.items(): var.set(layer==key or layer in old_selected)
         for layer,var in self.print_vars.items(): var.set(layer==key or layer in old_print)
         self.layer_transforms.update({k:v for k,v in old_transforms.items() if k in self.doc.layer_labels})
         self.layer_transforms[key]=LayerTransform(angle_deg=clip["transform"].angle_deg)
+        self.mirror_transforms={k:v for k,v in old_mirror_transforms.items() if k in self.doc.layer_labels}
         self.mirrored_layers=old_mirrored.intersection(self.doc.layer_labels)
         if clip.get("mirrored"): self.mirrored_layers.add(key)
         self.layer_mirror_vars[key].set(key in self.mirrored_layers)
         self.print_vars[key].set(bool(clip.get("print",True)))
+        old_copies[key]=tuple(clip.get("copies",(1,1)))
+        self._restore_layer_copies(old_copies)
         display=next((d for d,k0 in self._layer_display_to_key.items() if k0==key),None)
         if display: self.active_layer_var.set(display)
-        self._tile_signature=None; self._tile_geometry_signature=None
         self._active_layer_changed()
         event_canvas=(event is not None and getattr(event,"widget",None) is self.canvas and
                       hasattr(event,"x") and hasattr(event,"y"))
@@ -2529,11 +3040,24 @@ class PCBPrintApp:
                 if virtual_sheet:
                     try: paste_margin=max(0.0,float(self.margin_var.get().replace(",",".")))
                     except (AttributeError,TypeError,ValueError): paste_margin=0.0
-                    paste_dx,paste_dy=_clamp_paste_offset(
-                        old_bounds,target_bounds,paste_dx,paste_dy,paste_margin)
+                    # Clamp the actual transformed polygon in sheet coordinates,
+                    # including the allocated tile offset and rotation.
+                    view=self._view_geometry
+                    polygon=next((poly for poly,k0,paired in self._preview_hit_regions
+                                  if k0==key and not paired),None)
+                    if view and polygon:
+                        xs=[(x-view["page_x"])/view["pxmm"] for x,y in polygon]
+                        ys=[view["ph"]-(y-view["page_y"])/view["pxmm"] for x,y in polygon]
+                        fw,fo,cs,co,cw=self._photo_settings()
+                        fe,ce=_tile_annotation_extents(self.frame_var.get(),fw,fo,
+                                                       self.crosses_var.get(),cs,co,cw)
+                        pad=max(fe,ce if self.crosses_var.get() else 0.0)
+                        lo_x=paste_margin-(min(xs)-pad);hi_x=view["pw"]-paste_margin-(max(xs)+pad)
+                        lo_y=paste_margin-(min(ys)-pad);hi_y=view["ph"]-paste_margin-(max(ys)+pad)
+                        if lo_x<=hi_x: paste_dx=max(lo_x,min(hi_x,paste_dx))
+                        if lo_y<=hi_y: paste_dy=max(lo_y,min(hi_y,paste_dy))
                 self.layer_transforms[key]=LayerTransform(
                     tr.dx+paste_dx,tr.dy+paste_dy,tr.angle_deg)
-                self._tile_signature=None
                 self.redraw()
         self.save_board_settings(silent=True)
         self.status_var.set(f"Pasted template: {self.doc.layer_labels[key]}")
@@ -2567,21 +3091,19 @@ class PCBPrintApp:
         self.vars={}
         self.print_vars={}
         self.layer_mirror_vars={}
+        self.layer_copy_vars={}
+        self.layer_copies={k:(1,1) for k in self.doc.layer_labels}
         self.mirrored_layers=set()
         self._layer_display_to_key={}
         self.layer_transforms={k:LayerTransform() for k in self.doc.layer_labels}
         self.mirror_transforms={}
         self.active_mirror_copy_var.set(False)
-        self.tile_offsets={}; self._tile_signature=None; self._tile_geometry_signature=None
-        self._tile_slots={}; self._tile_slot_cols=1; self._tile_slot_rows=1; self._tile_layout_version=2; self._tile_slot_origin=(0.0,0.0)
-        self._layout_bounds=None
-        self._layout_anchor_center=None; self._layout_display_shift=[0.0,0.0]
         default_on=self.doc.default_on or {"gerber:profile"}
         self.gerber_mode=True
         if hasattr(self,"mirror_pair_chk"):
             self.mirror_pair_chk.state(["!disabled"])
         self.layers_frame.configure(text="Gerber films on sheet")
-        self.layers_hint.configure(text="Layer name toggles preview. Print independently includes it in output. Mirror changes this template's orientation without adding a pair, and applies to every grid repeat. Choose a layer in Placement to edit it.")
+        self.layers_hint.configure(text="Layer name toggles preview. Columns × rows beside each layer set its copy count. Print independently includes it in output. Mirror changes this template's orientation without adding a pair, and applies to every copy. Choose a layer in Placement to edit it.")
         for row in self.quick_group_rows: row.pack_forget()
         self.drag_group_chk.state(["!disabled"])
         labels_seen=set(); display_values=[]
@@ -2597,8 +3119,20 @@ class PCBPrintApp:
             display_values.append(display)
             text=f"{label}  ({self.doc.layer_counts.get(key,0)})"
             row=ttk.Frame(self.layer_inner); row.pack(fill="x",pady=1)
-            ttk.Checkbutton(row,text=text,variable=v,width=34,
+            ttk.Checkbutton(row,text=text,variable=v,width=22,
                             command=self._selection_changed).pack(side="left",fill="x",expand=True,anchor="w")
+            col_v=tk.StringVar(value="1"); row_v=tk.StringVar(value="1")
+            self.layer_copy_vars[key]=(col_v,row_v)
+            col_e=ttk.Entry(row,textvariable=col_v,width=3,justify="center")
+            col_e.pack(side="left",padx=(2,0))
+            ttk.Label(row,text="×").pack(side="left",padx=1)
+            row_e=ttk.Entry(row,textvariable=row_v,width=3,justify="center")
+            row_e.pack(side="left",padx=(0,4))
+            for ew in (col_e,row_e):
+                ew.bind("<FocusOut>",lambda _e,k=key:self._normalize_layer_copy_inputs(k),add="+")
+                ew.bind("<Return>",lambda _e,k=key:self._normalize_layer_copy_inputs(k),add="+")
+            col_v.trace_add("write",lambda *_args,k=key:self._layer_copy_var_changed(k))
+            row_v.trace_add("write",lambda *_args,k=key:self._layer_copy_var_changed(k))
             pv=tk.BooleanVar(value=on); self.print_vars[key]=pv
             ttk.Checkbutton(row,text="Print",variable=pv,width=5,
                 command=self._print_selection_changed).pack(side="left")
@@ -2614,31 +3148,181 @@ class PCBPrintApp:
             self.active_layer_var.set(preferred)
             if preferred in self._layer_display_to_key:
                 self.vars[self._layer_display_to_key[preferred]].set(True)
-            self._tile_signature = None
             self._active_layer_changed(redraw=redraw)
 
     def _target_layer_changed(self,event=None):
         key=self._active_key()
         if key and not self.vars[key].get():
             self.vars[key].set(True)
-            self._tile_signature=None
         self._active_layer_changed()
 
     def _active_key(self):
         return self._layer_display_to_key.get(self.active_layer_var.get())
 
-    def _independent_grid_active(self):
+    def _layer_copies(self,key):
+        if not key:
+            return 1,1
+        raw=getattr(self,"layer_copies",{}).get(key,(1,1))
+        try:
+            return max(1,min(30,int(raw[0]))),max(1,min(30,int(raw[1])))
+        except (TypeError,ValueError,IndexError):
+            return 1,1
+
+    def _restore_layer_copies(self,copies_map):
+        if not getattr(self,"doc",None):
+            return
+        prev=getattr(self,"_syncing_copy_vars",False)
+        self._syncing_copy_vars=True
+        try:
+            for key in self.doc.layer_labels:
+                pair=copies_map.get(key,(1,1))
+                try:
+                    c=max(1,min(30,int(pair[0]))); r=max(1,min(30,int(pair[1])))
+                except (TypeError,ValueError,IndexError):
+                    c,r=1,1
+                self.layer_copies[key]=(c,r)
+                if key in self.layer_copy_vars:
+                    self.layer_copy_vars[key][0].set(str(c))
+                    self.layer_copy_vars[key][1].set(str(r))
+            self._sync_active_copy_fields()
+        finally:
+            self._syncing_copy_vars=prev
+
+    def _sync_active_copy_fields(self):
+        key=self._active_key()
+        if not key or not hasattr(self,"cols_var") or not hasattr(self,"rows_var"):
+            return
+        c,r=self._layer_copies(key)
+        prev=getattr(self,"_syncing_copy_vars",False)
+        self._syncing_copy_vars=True
+        try:
+            self.cols_var.set(str(c))
+            self.rows_var.set(str(r))
+        finally:
+            self._syncing_copy_vars=prev
+
+    def _prune_layer_slots(self,key,cols_k,rows_k):
+        """Drop only out-of-range cell slots for one layer; keep all existing placements intact."""
+        if not getattr(self,"doc",None):
+            return
+        slots=getattr(self.doc,"_placement_slots",None)
+        if isinstance(slots,dict) and slots:
+            self.doc._placement_slots={
+                ident:xy for ident,xy in slots.items()
+                if ident[0]!=key or (ident[1]<rows_k and ident[2]<cols_k)
+            }
+
+    def _normalize_layer_copy_inputs(self,key,*_):
+        if getattr(self,"_syncing_copy_vars",False) or key not in getattr(self,"layer_copy_vars",{}):
+            return
+        c,r=self._layer_copies(key)
+        col_v,row_v=self.layer_copy_vars[key]
+        prev=getattr(self,"_syncing_copy_vars",False)
+        self._syncing_copy_vars=True
+        try:
+            col_v.set(str(c))
+            row_v.set(str(r))
+            if key==self._active_key():
+                self.cols_var.set(str(c))
+                self.rows_var.set(str(r))
+        finally:
+            self._syncing_copy_vars=prev
+
+    def _normalize_active_copy_inputs(self,*_):
+        key=self._active_key()
+        if key:
+            self._normalize_layer_copy_inputs(key)
+
+    def _layer_copy_var_changed(self,key,*_):
+        if getattr(self,"_syncing_copy_vars",False) or key not in getattr(self,"layer_copy_vars",{}):
+            return
+        col_v,row_v=self.layer_copy_vars[key]
+        try:
+            c=max(1,min(30,int(col_v.get().strip())))
+            r=max(1,min(30,int(row_v.get().strip())))
+        except (AttributeError,TypeError,ValueError):
+            return
+        if self.layer_copies.get(key)==(c,r):
+            return
+        self.layer_copies[key]=(c,r)
+        self._prune_layer_slots(key,c,r)
+        if key==self._active_key():
+            prev=getattr(self,"_syncing_copy_vars",False)
+            self._syncing_copy_vars=True
+            try:
+                self.cols_var.set(str(c))
+                self.rows_var.set(str(r))
+            finally:
+                self._syncing_copy_vars=prev
+        if hasattr(self,"canvas") and not getattr(self,"_sheet_switching",False):
+            self.redraw()
+
+    def _sheet_copy_var_changed(self,*_):
+        if getattr(self,"_syncing_copy_vars",False) or not getattr(self,"doc",None):
+            return
+        try:
+            c=max(1,min(30,int(self.cols_var.get().strip())))
+            r=max(1,min(30,int(self.rows_var.get().strip())))
+        except (AttributeError,TypeError,ValueError):
+            return
+        key=self._active_key()
+        if not key:
+            return
+        if self.layer_copies.get(key)==(c,r):
+            return
+        self.layer_copies[key]=(c,r)
+        self._prune_layer_slots(key,c,r)
+        if key in self.layer_copy_vars:
+            prev=getattr(self,"_syncing_copy_vars",False)
+            self._syncing_copy_vars=True
+            try:
+                self.layer_copy_vars[key][0].set(str(c))
+                self.layer_copy_vars[key][1].set(str(r))
+            finally:
+                self._syncing_copy_vars=prev
+        if hasattr(self,"canvas") and not getattr(self,"_sheet_switching",False):
+            self.redraw()
+
+    def _apply_copies_to_all_checked(self):
+        if not getattr(self,"doc",None):
+            return
+        try:
+            c=max(1,min(30,int(self.cols_var.get().strip())))
+            r=max(1,min(30,int(self.rows_var.get().strip())))
+        except (AttributeError,TypeError,ValueError):
+            c,r=self._layer_copies(self._active_key())
+        targets=self._selected()
+        if not targets:
+            self.status_var.set("Check at least one layer before applying copies to all checked layers.")
+            return
+        prev=getattr(self,"_syncing_copy_vars",False)
+        self._syncing_copy_vars=True
+        try:
+            for key in targets:
+                self.layer_copies[key]=(c,r)
+                self._prune_layer_slots(key,c,r)
+                if key in self.layer_copy_vars:
+                    self.layer_copy_vars[key][0].set(str(c))
+                    self.layer_copy_vars[key][1].set(str(r))
+        finally:
+            self._syncing_copy_vars=prev
+        if hasattr(self,"canvas"):
+            self.redraw()
+        self.save_board_settings(silent=True)
+        self.status_var.set(f"Applied {c} × {r} copies to {len(targets)} checked layer(s).")
+
+    def _independent_grid_active(self,key=None):
         flag=getattr(self,"independent_copies_var",None)
         if not flag or not flag.get() or not getattr(self,"doc",None): return False
-        try:
-            cols,rows,*_=self._settings()
-            return len(self._output_selected())==1 and not self.mirror_pair_var.get() and (cols>1 or rows>1)
-        except (TypeError,ValueError,AttributeError):
-            return False
+        target=key or self._active_key()
+        if not target: return False
+        cols,rows=self._layer_copies(target)
+        return cols>1 or rows>1
 
     def _active_grid_cell(self):
-        if not self._independent_grid_active(): return None
-        cols,rows,*_=self._settings()
+        key=self._active_key()
+        if not self._independent_grid_active(key): return None
+        cols,rows=self._layer_copies(key)
         row,col=getattr(self.doc,"_active_grid_copy",(0,0))
         if row<0 or col<0 or row>=rows or col>=cols:
             row,col=0,0
@@ -2648,7 +3332,6 @@ class PCBPrintApp:
     def _grid_copy_mode_changed(self):
         if self.doc and not hasattr(self.doc,"_active_grid_copy"):
             self.doc._active_grid_copy=(0,0)
-        if self._independent_grid_active(): self.active_mirror_copy_var.set(False)
         self._sync_active_transform_fields()
         self.redraw()
         self.save_board_settings(silent=True)
@@ -2659,17 +3342,20 @@ class PCBPrintApp:
             store={}; self.doc._grid_copy_transforms=store
         return store
 
-    def _set_grid_manual_transform(self,key,cell,combined):
-        base=self.layer_transforms.get(key,LayerTransform())
-        self._grid_copy_store()[(key,*cell)]=LayerTransform(
+    def _set_grid_manual_transform(self,key,cell,combined,paired=False):
+        regular=self.layer_transforms.get(key,LayerTransform())
+        base=self.mirror_transforms.get(key,regular) if paired else regular
+        self._grid_copy_store()[(key,cell[0],cell[1],bool(paired))]=LayerTransform(
             combined.dx-base.dx,combined.dy-base.dy,combined.angle_deg-base.angle_deg)
 
     def _sync_active_transform_fields(self):
+        self._sync_active_copy_fields()
         key=self._active_key()
         if not key:
             return
         cell=self._active_grid_cell()
-        tr=self._manual_transform(key,bool(self.active_mirror_copy_var.get()) if cell is None else False,cell)
+        paired=bool(self.active_mirror_copy_var.get() and self.mirror_pair_var.get())
+        tr=self._manual_transform(key,paired,cell)
         self.move_x_var.set(f"{tr.dx:.3f}")
         self.move_y_var.set(f"{tr.dy:.3f}")
         self.angle_var.set(f"{tr.angle_deg:.3f}")
@@ -2731,7 +3417,7 @@ class PCBPrintApp:
             sx=dx*self.preview_scale_mm; sy=-dy*self.preview_scale_mm
             if sx or sy:
                 self.canvas.move(layer["item"],sx,sy)
-            self._transform_preview_hit_regions((key,),paired,layer["center"],angle,sx,sy,cell)
+            self._transform_preview_hit_regions((key,),paired,layer["center"],-angle if paired else angle,sx,sy,cell)
         self._commit_raster_layers()
         self._sync_active_transform_fields()
         return True
@@ -2744,80 +3430,92 @@ class PCBPrintApp:
             angle=float(self.angle_var.get().replace(",","."))
         except ValueError:
             messagebox.showerror(APP_NAME,"Offsets and angle must be numeric."); return
+        is_paired=bool(self.active_mirror_copy_var.get() and self.mirror_pair_var.get())
         cell=self._active_grid_cell()
         if cell is not None:
             key=self._active_key()
             if not key: return
-            old=self._manual_transform(key,False,cell)
-            self._set_grid_manual_transform(key,cell,LayerTransform(dx,dy,angle))
-            if not self._apply_transform_to_raster((key,),False,{key:old},cell): self.redraw()
+            old=self._manual_transform(key,is_paired,cell)
+            angle_changed=abs(angle-old.angle_deg)>1e-9
+            self._set_grid_manual_transform(key,cell,LayerTransform(dx,dy,angle),paired=is_paired)
+            if angle_changed or not self._apply_transform_to_raster((key,),is_paired,{key:old},cell):
+                self.redraw()
             self._sync_active_transform_fields()
             self.status_var.set(f"Transform applied to copy {cell[0]+1},{cell[1]+1}")
             return
         targets=self._transform_targets(active_only=not self.drag_group_var.get())
         if not targets:
             messagebox.showinfo(APP_NAME,"Select or enable at least one layer."); return
-        is_paired=bool(self.active_mirror_copy_var.get())
         store=self.mirror_transforms if is_paired else self.layer_transforms
         old={key:store.get(key,self.layer_transforms.get(key,LayerTransform())) for key in targets}
+        active_key=self._active_key()
+        active_is_bottom=bool(active_key and is_bottom_layer(active_key))
+        angle_changed=False
         for key in targets:
-            paired=bool(self.sync_pair_var.get() and mirror_partner(key,self.doc.layer_labels) in targets)
-            layer_angle=-angle if paired and is_bottom_layer(key) else angle
+            opposite_side=bool(
+                self.sync_pair_var.get()
+                and mirror_partner(key,self.doc.layer_labels) in targets
+                and is_bottom_layer(key)!=active_is_bottom
+            )
+            layer_angle=-angle if opposite_side else angle
+            if abs(layer_angle-old[key].angle_deg)>1e-9:
+                angle_changed=True
             store[key]=LayerTransform(dx,dy,layer_angle)
         target_name="mirrored copies" if is_paired else "layers"
         self.status_var.set(f"Transform applied to {target_name}: "+", ".join(self.doc.layer_labels.get(k,k) for k in sorted(targets)))
-        self._tile_signature=None
-        if not self._apply_transform_to_raster(targets,is_paired,old):
+        if angle_changed or not self._apply_transform_to_raster(targets,is_paired,old):
             self.redraw()
+        self._sync_active_transform_fields()
 
     def rotate_active_90(self,direction):
         """Rotate the active film by a screen-relative quarter turn."""
         key=self._active_key()
         if not self.doc or not key:
             return
+        paired=bool(self.active_mirror_copy_var.get() and self.mirror_pair_var.get())
         cell=self._active_grid_cell()
         if cell is not None:
-            base=self._manual_transform(key,False,cell)
-            delta=90.0 if direction>0 else -90.0
-            self._set_grid_manual_transform(key,cell,LayerTransform(base.dx,base.dy,base.angle_deg+delta))
-            if not self._apply_transform_to_raster((key,),False,{key:base},cell): self.redraw()
-            self._sync_active_transform_fields()
+            base=self._manual_transform(key,paired,cell)
+            delta=(-90.0 if direction>0 else 90.0) if paired else (90.0 if direction>0 else -90.0)
+            self._set_grid_manual_transform(key,cell,LayerTransform(base.dx,base.dy,base.angle_deg+delta),paired=paired)
+            self._active_layer_changed()
             self.status_var.set(f"Copy {cell[0]+1},{cell[1]+1} rotated by 90°")
             return
-        paired=bool(self.active_mirror_copy_var.get())
         store=self.mirror_transforms if paired else self.layer_transforms
         base=store.get(key,self.layer_transforms.get(key,LayerTransform()))
         # The mirrored print copy reverses apparent rotation direction.
         delta=(-90.0 if direction>0 else 90.0) if paired else (90.0 if direction>0 else -90.0)
         store[key]=LayerTransform(base.dx,base.dy,base.angle_deg+delta)
-        self._tile_signature=None
-        if not self._apply_transform_to_raster((key,),paired,{key:base}):
-            self._active_layer_changed()
+        self._active_layer_changed()
         self.status_var.set("Mirrored copy rotated by 90°" if paired else "Film rotated by 90°")
 
     def reset_transform(self):
         if not self.doc: return
+        paired=bool(self.active_mirror_copy_var.get() and self.mirror_pair_var.get())
         cell=self._active_grid_cell()
         if cell is not None:
             key=self._active_key()
             if not key: return
-            old=self._manual_transform(key,False,cell)
-            self._grid_copy_store().pop((key,*cell),None)
-            if not self._apply_transform_to_raster((key,),False,{key:old},cell): self.redraw()
+            old=self._manual_transform(key,paired,cell)
+            store=self._grid_copy_store()
+            store.pop((key,cell[0],cell[1],bool(paired)),None)
+            if not paired:
+                store.pop((key,cell[0],cell[1]),None)
+            if abs(old.angle_deg)>1e-9 or not self._apply_transform_to_raster((key,),paired,{key:old},cell):
+                self.redraw()
             self._sync_active_transform_fields()
             return
         targets=self._transform_targets(active_only=not self.drag_group_var.get())
-        paired=bool(self.active_mirror_copy_var.get())
         store=self.mirror_transforms if paired else self.layer_transforms
         old={key:store.get(key,self.layer_transforms.get(key,LayerTransform())) for key in targets}
+        angle_changed=any(abs(tr.angle_deg)>1e-9 for tr in old.values())
         if paired:
             for key in targets:
                 self.mirror_transforms.pop(key,None)
         else:
             for key in targets:
                 self.layer_transforms[key]=LayerTransform()
-        self._tile_signature=None
-        if not self._apply_transform_to_raster(targets,paired,old):
+        if angle_changed or not self._apply_transform_to_raster(targets,paired,old):
             self._active_layer_changed()
             self.redraw()
 
@@ -2907,13 +3605,17 @@ class PCBPrintApp:
         if measure_mode is not None and measure_mode.get():
             return self._measure_drag_start(event)
         if not self.doc or not self.preview_scale_mm: return
+        if getattr(self,"_raster_quality_refresh_pending",False):
+            # Never drag hidden vectors under a stale placeholder.
+            self.redraw()
+            self._cancel_raster_cache()
         hit=self._hit_test_preview_layer(event.x,event.y)
         if not hit: return
         # A previously queued zoom/pan refresh must not commit layer mode
         # while the user is holding the mouse down.
         self._cancel_raster_restore()
         clicked,clicked_pair=hit
-        cell=getattr(self,"_last_hit_grid_cell",None) if self._independent_grid_active() else None
+        cell=getattr(self,"_last_hit_grid_cell",None) if self._independent_grid_active(clicked) else None
         old_active=(self._active_key(),bool(self.active_mirror_copy_var.get()),self._active_grid_cell())
         if cell is not None: self.doc._active_grid_copy=cell
         display=next((d for d,k in self._layer_display_to_key.items() if k==clicked),None)
@@ -2930,21 +3632,17 @@ class PCBPrintApp:
         targets={clicked} if cell is not None else self._transform_targets(active_only=not self.drag_group_var.get(),clicked_key=clicked)
         starts={k:self._manual_transform(k,clicked_pair,cell) for k in targets}
         rotate=bool(getattr(event,"state",0) & 0x0001)  # Shift + left-drag rotates.
-        center_screen=next(((sum(x for x,y in poly)/len(poly),sum(y for x,y in poly)/len(poly))
-                            for poly,key,pair in self._preview_hit_regions
-                            if key==clicked and pair==clicked_pair and len(poly)>=3),
-                           (event.x,event.y))
-        if cell is not None:
-            center_screen=self._instance_screen_center(clicked,clicked_pair,cell)
+        hit_cell=getattr(self,"_last_hit_grid_cell",None)
+        center_screen=self._instance_screen_center(clicked,clicked_pair,hit_cell)
         v=getattr(self,"_view_geometry",None) or {}
         anchor_sheet=(
             (center_screen[0]-v.get("page_x",0))/max(v.get("pxmm",1),1e-9),
             v.get("ph",0)-(center_screen[1]-v.get("page_y",0))/max(v.get("pxmm",1),1e-9))
-        self._drag_state={"x":event.x,"y":event.y,"targets":targets,"starts":starts,
+        self._drag_state={"x":event.x,"y":event.y,"active_key":clicked,"targets":targets,"starts":starts,
                           "paired":bool(clicked_pair),"cell":cell,"mode":"rotate" if rotate else "move",
-                          "bounds":self._layout_bounds,"signature":self._tile_signature,
                           "center_sheet":anchor_sheet,"applied_dx":0.0,"applied_dy":0.0,
-                          "applied_angles":{k:0.0 for k in targets},"center_screen":center_screen}
+                          "applied_angles":{k:0.0 for k in targets},"center_screen":center_screen,
+                          "centers":{k:self._instance_screen_center(k,clicked_pair,cell) for k in targets}}
         self._hide_preview_tooltip()
         if cell is None: self._begin_raster_layers(targets,bool(clicked_pair))
         else: self._begin_raster_layers(targets,bool(clicked_pair),cell)
@@ -2966,13 +3664,12 @@ class PCBPrintApp:
             delta_angle=(event.x-state["x"])*0.5
             if state.get("paired"):
                 delta_angle=-delta_angle  # mirror reverses the visible rotation direction
+            active_is_bottom=is_bottom_layer(state.get("active_key",""))
             for key,base in state["starts"].items():
-                direction=-1 if self.sync_pair_var.get() and is_bottom_layer(key) else 1
+                direction=-1 if (self.sync_pair_var.get() and is_bottom_layer(key)!=active_is_bottom) else 1
                 value=LayerTransform(base.dx,base.dy,base.angle_deg+direction*delta_angle)
-                if cell is not None: self._set_grid_manual_transform(key,cell,value)
+                if cell is not None: self._set_grid_manual_transform(key,cell,value,paired=state.get("paired",False))
                 else: store[key]=value
-            self._layout_bounds=state.get("bounds")
-            self._tile_signature=state.get("signature")
             if getattr(self,"_raster_mode",None)!="layers":
                 begin_layers()
             if getattr(self,"_raster_mode",None)=="layers":
@@ -2981,7 +3678,8 @@ class PCBPrintApp:
                     change=current-state["applied_angles"].get(key,0.0)
                     if abs(change)>1e-12:
                         self._transform_preview_hit_regions((key,),state.get("paired",False),
-                            state.get("center_screen"),angle=change,cell=cell)
+                            state.get("centers",{}).get(key,state.get("center_screen")),
+                            angle=-change if state.get("paired") else change,cell=cell)
                         state["applied_angles"][key]=current
                 self._queue_raster_layer_rotation(state)
                 self._draw_active_selection()
@@ -3000,7 +3698,7 @@ class PCBPrintApp:
             dy=round(target_y/step)*step-anchor_y
         for key,base in state["starts"].items():
             value=LayerTransform(base.dx+dx,base.dy+dy,base.angle_deg)
-            if cell is not None: self._set_grid_manual_transform(key,cell,value)
+            if cell is not None: self._set_grid_manual_transform(key,cell,value,paired=state.get("paired",False))
             else: store[key]=value
 
         ddx=dx-state["applied_dx"]
@@ -3026,13 +3724,12 @@ class PCBPrintApp:
         self._draw_active_selection()
         state["applied_dx"]=dx
         state["applied_dy"]=dy
-        self._layout_bounds=state.get("bounds")
-        self._tile_signature=state.get("signature")
 
     def _drag_end(self,event):
         if self._measure_drag_end(event):
             return
         if self._drag_state:
+            was_rotate=self._drag_state.get("mode")=="rotate"
             self._drag_state=None
             self.canvas.configure(cursor="")
             if self._pending_redraw is not None:
@@ -3041,7 +3738,9 @@ class PCBPrintApp:
                 self._pending_redraw=None
             self._cancel_raster_restore()
             self._sync_active_transform_fields()
-            if getattr(self,"_raster_mode",None)=="layers":
+            if was_rotate:
+                self.redraw()
+            elif getattr(self,"_raster_mode",None)=="layers":
                 self._commit_raster_layers()
             elif getattr(self,"_raster_mode",None) is None:
                 self.redraw()
@@ -3051,15 +3750,11 @@ class PCBPrintApp:
             return
         self.layer_transforms={k:LayerTransform() for k in self.doc.layer_labels}
         self.mirror_transforms={}
-        self._tile_signature=None
-        self._tile_geometry_signature=None
-        self._tile_slots={}; self._tile_slot_cols=1; self._tile_slot_rows=1; self._tile_layout_version=2; self._tile_slot_origin=(0.0,0.0)
-        self.tile_offsets={}
-        self._layout_bounds=None
-        self.doc._repeat_layout_bounds={}
         self.doc._grid_copy_transforms={}
+        self.doc._placement_slots={}
+        self.doc._placement_slot_geometry=None
         self.doc._active_grid_copy=(0,0)
-        self._layout_anchor_center=None; self._layout_display_shift=[0.0,0.0]
+        self._sync_active_transform_fields()
         self.redraw()
 
     def set_all_layers(self,state):
@@ -3100,7 +3795,6 @@ class PCBPrintApp:
         self.negative_var.set(True)
         self.frame_var.set(True)
         self.crosses_var.set(True)
-        self._tile_signature=None
         self.status_var.set("Film selected. Check additional layers to place multiple films on this sheet.")
         self._active_layer_changed()
 
@@ -3119,7 +3813,6 @@ class PCBPrintApp:
             self.mirrored_layers.add(key)
         else:
             self.mirrored_layers.discard(key)
-        self._tile_signature=None
         self._active_layer_changed()
         self.save_board_settings(silent=True)
 
@@ -3133,206 +3826,17 @@ class PCBPrintApp:
             key=next(iter(sorted(selected)))
             display=next((d for d,k in self._layer_display_to_key.items() if k==key),None)
             if display: self.active_layer_var.set(display)
-        self._tile_signature = None
         self._active_layer_changed()
 
-    def _prepare_tile_layout(self, selected, paper=None, landscape=None, margin=None, gap=None):
-        """Keep existing films fixed; place new films in the nearest free paper-grid slots."""
-        if not self.doc:
-            return
-        selected=tuple(sorted(selected))
-        self._repeat_overlap_warning=False
-        pair_on=bool(self.mirror_pair_var.get())
-        if paper is None:
-            try:
-                cols,rows,gap,margin,paper,landscape,fit=self._settings()
-            except Exception:
-                return
-        if not selected:
-            self._layout_bounds=None
-            return
-        try:
-            fw,fo,cs,co,cw=self._photo_settings()
-            frame_on=bool(self.frame_var.get())
-            crosses_on=bool(self.crosses_var.get())
-            frame_extent,cross_extent=_tile_annotation_extents(
-                frame_on,fw,fo,crosses_on,cs,co,cw)
-            pw,ph=PAPER_MM.get(paper,PAPER_MM["A4"])
-            if landscape: pw,ph=ph,pw
-            footprints=[layer_board_bounds(self.doc,key) for key in selected]
-            board_w=max(bounds[2]-bounds[0] for bounds in footprints)
-            board_h=max(bounds[3]-bounds[1] for bounds in footprints)
-            # A square clearance covers unrotated and 90-degree films. Unlike
-            # the previous circumcircle pitch, this uses sheet area efficiently.
-            extent=max(frame_extent,cross_extent if crosses_on else 0.0)
-            tile_side=max(board_w,board_h)+2*extent
-            pitch=max(tile_side+max(0.0,gap),tile_side+0.5 if crosses_on else 0.0)
-            grid_cols=max(1,int((pw-2*margin+max(0.0,gap))/max(pitch,1e-9)))
-            grid_rows=max(1,int((ph-2*margin+max(0.0,gap))/max(pitch,1e-9)))
-            if pair_on:
-                grid_cols=max(2,grid_cols)
-
-            geometry_signature=(paper,landscape,margin,gap,frame_on,fw,fo,
-                                crosses_on,cs,co,cw,board_w,board_h,
-                                grid_cols,grid_rows,pitch)
-            if geometry_signature!=getattr(self,"_tile_geometry_signature",None):
-                # Annotation and paper settings change slot spacing for NEW
-                # films, not the coordinates of already placed films. Re-map
-                # occupancy to the new grid without rewriting saved offsets.
-                old_offsets=dict(getattr(self,"tile_offsets",{}))
-                self.tile_offsets=old_offsets
-                self._tile_slots={}
-                occupied=set()
-                total=grid_cols*grid_rows
-                for instance,(dx,dy) in sorted(old_offsets.items()):
-                    candidates=sorted(range(total),key=lambda cell:
-                        ((cell%grid_cols-(grid_cols-1)/2)*pitch-dx)**2 +
-                        (((grid_rows-1)/2-cell//grid_cols)*pitch-dy)**2)
-                    cell=next((c for c in candidates if c not in occupied),None)
-                    if cell is None:
-                        cell=total
-                        while cell in occupied: cell+=1
-                    occupied.add(cell)
-                    self._tile_slots[instance]=cell
-                self._tile_slot_cols=grid_cols
-                self._tile_slot_rows=grid_rows
-                self._tile_layout_version=2
-                self._tile_slot_origin=(0.0,0.0)
-                self._restore_tile_slots=False
-                self._tile_geometry_signature=geometry_signature
-
-            # Older profiles can have offsets without saved occupancy.
-            if self.tile_offsets and not self._tile_slots:
-                occupied=set()
-                for instance,(dx,dy) in sorted(self.tile_offsets.items()):
-                    total=self._tile_slot_cols*self._tile_slot_rows
-                    candidates=sorted(range(total),key=lambda cell:
-                        ((cell%self._tile_slot_cols-(self._tile_slot_cols-1)/2)*pitch-dx)**2+
-                        (((self._tile_slot_rows-1)/2-cell//self._tile_slot_cols)*pitch-dy)**2)
-                    cell=next((c for c in candidates if c not in occupied),None)
-                    if cell is None:
-                        cell=total
-                        while cell in occupied: cell+=1
-                    occupied.add(cell); self._tile_slots[instance]=cell
-
-            def cell_position(cell):
-                row,col=divmod(cell,self._tile_slot_cols)
-                return ((col-(self._tile_slot_cols-1)/2)*pitch,
-                        ((self._tile_slot_rows-1)/2-row)*pitch)
-
-            def free_cells():
-                occupied=set(self._tile_slots.values())
-                total=self._tile_slot_cols*self._tile_slot_rows
-                inside=[c for c in range(total) if c not in occupied]
-                inside.sort(key=lambda c:(abs(c//self._tile_slot_cols-(self._tile_slot_rows-1)/2),
-                                          abs(c%self._tile_slot_cols-(self._tile_slot_cols-1)/2)))
-                return inside,occupied
-
-            def allocate_single(instance,near_cell=None):
-                available,occupied=free_cells()
-                if near_cell is not None and available:
-                    nr,nc=divmod(near_cell,self._tile_slot_cols)
-                    available.sort(key=lambda c:(abs(c//self._tile_slot_cols-nr)+abs(c%self._tile_slot_cols-nc),c))
-                if available:
-                    cell=available[0]
-                else:
-                    cell=self._tile_slot_cols*self._tile_slot_rows+sum(
-                        1 for c in occupied if c>=self._tile_slot_cols*self._tile_slot_rows)
-                self._tile_slots[instance]=cell
-                self.tile_offsets[instance]=cell_position(cell)
-
-            def allocate_pair(key):
-                available,occupied=free_cells()
-                candidates=[]
-                center_row=(self._tile_slot_rows-1)/2
-                center_col=(self._tile_slot_cols-1)/2
-                for row in range(self._tile_slot_rows):
-                    for col in range(self._tile_slot_cols-1):
-                        left=row*self._tile_slot_cols+col
-                        right=left+1
-                        if left not in occupied and right not in occupied:
-                            candidates.append((abs(row-center_row)+abs(col+0.5-center_col),row,col,left,right))
-                if candidates:
-                    _,row,col,left,right=min(candidates)
-                else:
-                    row=self._tile_slot_rows+sum(1 for c in occupied if c>=self._tile_slot_cols*self._tile_slot_rows)
-                    col=max(0,(self._tile_slot_cols-2)//2)
-                    left=row*self._tile_slot_cols+col; right=left+1
-                    while left in occupied or right in occupied:
-                        row+=1; left=row*self._tile_slot_cols+col; right=left+1
-                for paired,cell in ((False,left),(True,right)):
-                    instance=(key,paired)
-                    self._tile_slots[instance]=cell
-                    self.tile_offsets[instance]=cell_position(cell)
-
-            for key in selected:
-                regular=(key,False); mirrored=(key,True)
-                if pair_on:
-                    has_regular=regular in self._tile_slots
-                    has_mirror=mirrored in self._tile_slots
-                    if not has_regular and not has_mirror:
-                        allocate_pair(key)
-                    elif has_regular and not has_mirror:
-                        allocate_single(mirrored,near_cell=self._tile_slots[regular])
-                    elif has_mirror and not has_regular:
-                        allocate_single(regular,near_cell=self._tile_slots[mirrored])
-                elif regular not in self._tile_slots:
-                    allocate_single(regular)
-
-            instances=[(key,paired) for key in selected
-                       for paired in ((False,True) if pair_on else (False,))]
-            base={(key,paired):LayerTransform(
-                        dx=self.tile_offsets.get((key,paired),(0.0,0.0))[0],
-                        dy=self.tile_offsets.get((key,paired),(0.0,0.0))[1],
-                        angle_deg=self._manual_transform(key,paired).angle_deg)
-                  for key,paired in instances}
-            self._layout_bounds=compute_layout_bounds(self.doc,set(selected),base,
-                self.mirror_bottom_var.get(),self.negative_var.get(),frame_on,fw,
-                crosses_on,cs,co,fo,pair_on)
-            # A repeated grid uses its layout bounds for spacing as well as
-            # centering. Freeze that reference when the grid is created, so
-            # checking a frame or marks doesn't move every existing copy.
-            if len(selected)==1 and not pair_on:
-                try:
-                    repeat_cols=max(1,min(30,int(self.cols_var.get())))
-                    repeat_rows=max(1,min(30,int(self.rows_var.get())))
-                except (AttributeError,TypeError,ValueError):
-                    repeat_cols=repeat_rows=1
-                if repeat_cols>1 or repeat_rows>1:
-                    cache=getattr(self.doc,"_repeat_layout_bounds",None)
-                    if cache is None:
-                        cache={}; self.doc._repeat_layout_bounds=cache
-                    cache_key=(selected[0],repeat_cols,repeat_rows)
-                    actual=self._layout_bounds
-                    self._layout_bounds=cache.setdefault(cache_key,actual)
-                    aw=actual[2]-actual[0]; ah=actual[3]-actual[1]
-                    bw=self._layout_bounds[2]-self._layout_bounds[0]
-                    bh=self._layout_bounds[3]-self._layout_bounds[1]
-                    self._repeat_overlap_warning=((repeat_cols>1 and aw>bw+gap+1e-6) or
-                                                  (repeat_rows>1 and ah>bh+gap+1e-6))
-        except Exception:
-            self._layout_bounds=None
-
-    def _manual_transform(self,key,paired=False,cell=None):
-        regular=getattr(self,"layer_transforms",{}).get(key,LayerTransform())
-        if paired:
-            return getattr(self,"mirror_transforms",{}).get(key,regular)
+    def _manual_transform(self, key, paired=False, cell=None):
+        regular = getattr(self, "layer_transforms", {}).get(key, LayerTransform())
+        base = getattr(self, "mirror_transforms", {}).get(key, regular) if paired else regular
         if cell is not None:
-            extra=getattr(self.doc,"_grid_copy_transforms",{}).get((key,*cell),LayerTransform())
-            return LayerTransform(regular.dx+extra.dx,regular.dy+extra.dy,
-                                  regular.angle_deg+extra.angle_deg,regular.mirror_x)
-        return regular
-
-    def _effective_transforms(self, selected, include_manual=True):
-        pair_on=bool(self.mirror_pair_var.get() and self.doc)
-        result={}
-        for key in selected:
-            for paired in ((False,True) if pair_on else (False,)):
-                manual=self._manual_transform(key,paired) if include_manual else LayerTransform()
-                base=self.tile_offsets.get((key,paired),(0.0,0.0))
-                result[(key,paired)]=LayerTransform(base[0]+manual.dx,base[1]+manual.dy,
-                    manual.angle_deg,key in getattr(self,"mirrored_layers",set()))
-        return result
+            extra = _get_grid_copy_extra(getattr(self.doc, "_grid_copy_transforms", {}), key, cell[0], cell[1], paired)
+            if extra is not None:
+                return LayerTransform(base.dx + extra.dx, base.dy + extra.dy,
+                                      base.angle_deg + extra.angle_deg, base.mirror_x)
+        return base
 
     def _sync_virtual_sheet_paper_bounds(self):
         """Keep a virtual sheet's document bounds synchronized with its paper settings."""
@@ -3515,9 +4019,150 @@ class PCBPrintApp:
         self._draw_measurement()
         self._schedule_raster_scene_cache()
 
+    def _compute_placements(self,selected,gap,margin,paper,landscape):
+        if not self.doc or not selected:
+            return []
+        fw,fo,cs,co,cw=self._photo_settings()
+        layer_copies={k:self._layer_copies(k) for k in selected}
+        proposed=compute_sheet_placements(
+            self.doc,
+            selected,
+            layer_copies=layer_copies,
+            gap=gap,
+            margin=margin,
+            paper=paper,
+            landscape=landscape,
+            mirror_bottom=bool(self.mirror_bottom_var.get()),
+            mirror_pair=bool(self.mirror_pair_var.get()),
+            mirror_alt=bool(self.mirror_alt_var.get()),
+            mirrored_layers=set(getattr(self,"mirrored_layers",set())),
+            manual_transforms=getattr(self,"layer_transforms",{}),
+            mirror_transforms=getattr(self,"mirror_transforms",{}),
+            grid_copy_transforms=getattr(self.doc,"_grid_copy_transforms",{}),
+            independent_copies=bool(getattr(self,"independent_copies_var",None) and self.independent_copies_var.get()),
+            frame_enabled=bool(self.frame_var.get()),
+            frame_width=fw,
+            frame_offset=fo,
+            crosses_enabled=bool(self.crosses_var.get()),
+            cross_size=cs,
+            cross_offset=co,
+            cross_width=cw,
+        )
+        return self._stabilize_sheet_placements(proposed,gap,margin,paper,landscape)
+
+    def _stabilize_sheet_placements(self, proposed, gap, margin, paper, landscape):
+        """Keep existing physical slot anchors stable across layer/copy edits.
+
+        New slots are placed relative to known tiles of the same layer (or in a free
+        in-sheet position if adding a tile would overlap or spill past sheet margins).
+        Changing paper or gap intentionally reflows the automatic placement.
+        """
+        geometry = (paper, bool(landscape), float(gap), float(margin))
+        doc = self.doc
+        slots = getattr(doc, "_placement_slots", {})
+        if getattr(doc, "_placement_slot_geometry", None) != geometry:
+            slots = {}
+        slots = dict(slots)
+
+        def ident(p):
+            return (p.key, p.row, p.col, p.paired)
+
+        known = [p for p in proposed if ident(p) in slots]
+        known_by_pair = {}
+        known_by_key = {}
+        for p in known:
+            known_by_pair.setdefault((p.key, p.paired), p)
+            known_by_key.setdefault(p.key, p)
+
+        def shift_for(p):
+            ref = known_by_pair.get((p.key, p.paired)) or known_by_key.get(p.key) or (known[0] if known else None)
+            if ref is None:
+                return 0.0, 0.0
+            xref, yref = slots[ident(ref)]
+            return xref - ref.slot_dx, yref - ref.slot_dy
+
+        def relocated(p, xy):
+            dx = xy[0] - p.slot_dx
+            dy = xy[1] - p.slot_dy
+            t = p.transform
+            return replace(
+                p,
+                slot_dx=xy[0],
+                slot_dy=xy[1],
+                transform=replace(t, dx=t.dx + dx, dy=t.dy + dy),
+                bounds=(p.bounds[0] + dx, p.bounds[1] + dy, p.bounds[2] + dx, p.bounds[3] + dy),
+            )
+
+        placed = [relocated(p, slots[ident(p)]) for p in known]
+        pw, ph = PAPER_MM.get(paper, PAPER_MM["A4"])
+        if landscape:
+            pw, ph = ph, pw
+        avail_w = pw - 2.0 * margin
+        avail_h = ph - 2.0 * margin
+
+        def free(b):
+            return all(
+                b[2] + gap <= q.bounds[0] + 1e-7 or q.bounds[2] + gap <= b[0] + 1e-7 or
+                b[3] + gap <= q.bounds[1] + 1e-7 or q.bounds[3] + gap <= b[1] + 1e-7
+                for q in placed
+            )
+
+        def in_sheet(b):
+            return (
+                b[0] >= margin - 1e-7 and b[1] >= margin - 1e-7 and
+                b[2] <= pw - margin + 1e-7 and b[3] <= ph - margin + 1e-7
+            )
+
+        for p in proposed:
+            key = ident(p)
+            if key in slots:
+                continue
+            sx, sy = shift_for(p)
+            guess = (p.slot_dx + sx, p.slot_dy + sy)
+            q = relocated(p, guess)
+            width = q.bounds[2] - q.bounds[0]
+            height = q.bounds[3] - q.bounds[1]
+            fits_sheet = (width <= avail_w + 1e-7 and height <= avail_h + 1e-7)
+            need_search = (not free(q.bounds)) or (known and fits_sheet and not in_sheet(q.bounds))
+            if need_search:
+                # Search in-sheet positions adjacent to existing rectangles.
+                xs = {q.bounds[0], margin, pw - margin - width}
+                ys = {q.bounds[1], margin, ph - margin - height}
+                for old in placed:
+                    xs.update((old.bounds[2] + gap, old.bounds[0] - gap - width))
+                    ys.update((old.bounds[3] + gap, old.bounds[1] - gap - height))
+                choices = []
+                for x in xs:
+                    for y in ys:
+                        b = (x, y, x + width, y + height)
+                        if in_sheet(b) and free(b):
+                            choices.append(((x - q.bounds[0]) ** 2 + (y - q.bounds[1]) ** 2, x, y))
+                if choices:
+                    _, x, y = min(choices)
+                    guess = (guess[0] + x - q.bounds[0], guess[1] + y - q.bounds[1])
+                    q = relocated(p, guess)
+                elif not free(q.bounds):
+                    # Deliberately outside the page if there is no safe free slot;
+                    # validation then blocks export rather than silently overlapping.
+                    guess = (guess[0] + pw + gap, guess[1])
+                    q = relocated(p, guess)
+            slots[key] = guess
+            placed.append(q)
+
+        doc._placement_slots = slots
+        doc._placement_slot_geometry = geometry
+        bykey = {ident(p): p for p in placed}
+        return [bykey[ident(p)] for p in proposed]
+
     def redraw(self):
-        if not hasattr(self,"canvas"):
+        if not hasattr(self,"canvas") or getattr(self,"_suppress_preview_render",False):
             return
+        if self.doc:
+            try:
+                settings=self._settings()
+                fw,fo,cs,co,cw=self._photo_settings()
+            except Exception:
+                return
         self._cancel_raster_restore()
         self._cancel_raster_frame()
         self._cancel_raster_cache()
@@ -3531,6 +4176,7 @@ class PCBPrintApp:
         self._raster_placeholder_photo=None
         self._raster_placeholder_item=None
         self._raster_instance_cache={}
+        self._raster_instance_origins={}
         self._raster_instance_bounds={}
         self._raster_static_cache=None
         self._raster_instance_order=[]
@@ -3543,16 +4189,12 @@ class PCBPrintApp:
         self.canvas.delete("all")
         self._preview_hit_regions=[]
         self._preview_hit_cells=[]
+        self._current_placements=[]
         if not self.doc:
             self._view_geometry=None
             self._hide_preview_scrollbars()
             return
-        try:
-            settings=self._settings()
-            fw,fo,cs,co,cw=self._photo_settings()
-        except Exception:
-            return
-        cols,rows,gap,margin,paper,landscape,fit=settings
+        _cols,_rows,gap,margin,paper,landscape,_fit=settings
         output=self._output_selected()
         if not output:
             if self.doc.source_format=="Virtual sheet":
@@ -3564,76 +4206,54 @@ class PCBPrintApp:
             self._view_geometry=None
             self._hide_preview_scrollbars()
             return
-        self._prepare_tile_layout(output,paper,landscape,margin,gap)
-        effective=self._effective_transforms(output)
         pair_on=bool(self.mirror_pair_var.get())
         mirror_bottom=bool(self.mirror_bottom_var.get())
-        mirror_alternates=bool(self.mirror_alt_var.get())
         negative_mode=bool(self.negative_var.get())
         frame_enabled=bool(self.frame_var.get())
         crosses_enabled=bool(self.crosses_var.get())
         active_key=self._active_key()
-        active_pair=bool(self.active_mirror_copy_var.get() and pair_on)
-        # Manual X/Y placement is deliberately excluded from the page-centering
-        # bounds, but it must be included in viewport culling or a moved film can
-        # be incorrectly discarded when zooming in.
-        visibility_bounds=compute_layout_bounds(
-            self.doc,output,effective,mirror_bottom,negative_mode,
-            frame_enabled,fw,crosses_enabled,cs,co,fo,pair_on)
-        copies_grid_unused=bool(len(output)>1 or pair_on)
-        entry_state="disabled" if copies_grid_unused else "normal"
+        entry_state="normal" if active_key else "disabled"
         self.cols_widget.configure(state=entry_state); self.rows_widget.configure(state=entry_state)
-        self.mirror_alt_check.state(["disabled"] if copies_grid_unused else ["!disabled"])
-        self.grid_hint.set("Grid disabled: checked layers are placed as separate tiles." if len(output)>1
-                           else ("Grid disabled: printing the original and mirrored copy." if pair_on
-                                 else "The N×M grid repeats one selected layer."))
-        layout_bounds=self._layout_bounds or compute_layout_bounds(
-            self.doc,output,self._effective_transforms(output,False),
-            mirror_bottom,negative_mode,
-            frame_enabled,fw,crosses_enabled,cs,co,fo,pair_on)
-        if len(output)>1 or pair_on:
-            cols=rows=1
-        center=((layout_bounds[0]+layout_bounds[2])/2,
-                (layout_bounds[1]+layout_bounds[3])/2)
-        if self._layout_anchor_center is None:
-            self._layout_anchor_center=center
+        any_multi_col=any(self._layer_copies(k)[0]>1 for k in output)
+        self.mirror_alt_check.state(["!disabled"] if (not pair_on and any_multi_col) else ["disabled"])
+        if active_key:
+            ac,ar=self._layer_copies(active_key)
+            active_label=self.doc.layer_labels.get(active_key,active_key)
+            self.grid_hint.set(
+                f"Active layer «{active_label}»: {ac} × {ar}."
+                +(" Each copy includes a mirrored pair." if pair_on else " Adjust each layer's copies in Layers or here.")
+            )
         else:
-            self._layout_display_shift[0]+=center[0]-self._layout_anchor_center[0]
-            self._layout_display_shift[1]+=center[1]-self._layout_anchor_center[1]
-            self._layout_anchor_center=center
-        try:
-            pw,ph,scale,x0,y0,bw,bh=grid_geometry(
-                self.doc,cols,rows,gap,margin,paper,landscape,fit,layout_bounds,
-                allow_overflow=True)
-            # Keep existing films at the same sheet coordinates when the
-            # selected layout's bounding box changes (e.g. another layer is enabled).
-            x0+=self._layout_display_shift[0]
-            y0+=self._layout_display_shift[1]
-        except Exception as e:
-            self.scale_label.set("Scale: does not fit")
-            self.status_var.set(str(e))
-            self._view_geometry=None
-            self._hide_preview_scrollbars()
-            return
-        preview_grid_w=cols*bw+(cols-1)*gap
-        preview_grid_h=rows*bh+(rows-1)*gap
-        layout_fits=(preview_grid_w*scale<=pw-2*margin+1e-7 and
-                     preview_grid_h*scale<=ph-2*margin+1e-7)
-        scale_text=f"Print scale: {scale*100:.1f}%"+(" (1:1)" if abs(scale-1)<1e-6 else " (scaled down)")
+            self.grid_hint.set("Select a layer to configure its copies.")
+        pw,ph=PAPER_MM.get(paper,PAPER_MM["A4"])
+        if landscape: pw,ph=ph,pw
+        scale=1.0
+        placements=self._compute_placements(output,gap,margin,paper,landscape)
+        self._current_placements=placements
+        overall=placements_bounds(placements)
+        margins_ok=(pw-2*margin>0 and ph-2*margin>0)
+        layout_fits=margins_ok and (
+            overall is None or (
+                overall[0]>=margin-1e-6 and overall[1]>=margin-1e-6 and
+                overall[2]<=pw-margin+1e-6 and overall[3]<=ph-margin+1e-6
+            )
+        )
+        scale_text=f"Print scale: {scale*100:.1f}% (1:1)"
         if not layout_fits:
             scale_text+=" — layout overflows sheet"
         self.scale_label.set(scale_text)
-        if not layout_fits:
+        if not margins_ok:
+            self.status_var.set(f"Margins exceed {paper} dimensions.")
+        elif not layout_fits:
             self.status_var.set(f"The layout exceeds {paper} at 1:1. Preview is shown with overflow; printing remains blocked until it fits.")
         elif self.doc.warnings:
             self.status_var.set("\n".join(self.doc.warnings))
-        elif len(output) > 1:
-            self.status_var.set(f"Layers placed in separate tiles: {len(output)}")
+        elif len(output)>1:
+            self.status_var.set(f"Layers placed: {len(output)} ({len(placements)} film(s), gap {gap:g} mm)")
         else:
-            self.status_var.set(f"Photomask film: {self.doc.layer_labels.get(next(iter(output)), '')}")
-        if getattr(self,"_repeat_overlap_warning",False):
-            self.status_var.set(self.status_var.get()+
-                " | Repeated films or marks may overlap; increase tile gap or auto-arrange.")
+            only_key=next(iter(output))
+            oc,orow=self._layer_copies(only_key)
+            self.status_var.set(f"Photomask film: {self.doc.layer_labels.get(only_key,'')} ({oc} × {orow}, gap {gap:g} mm)")
         cw_canvas=max(1,self.canvas.winfo_width())
         ch_canvas=max(1,self.canvas.winfo_height())
         base_pxmm=max(0.05,min((cw_canvas-70)/pw,(ch_canvas-70)/ph))
@@ -3669,146 +4289,121 @@ class PCBPrintApp:
                         self.canvas.create_line(page_x,gy,page_x+pagew,gy,fill="#edf0f3",width=1,tags=("sheet_grid",))
             except (TypeError,ValueError):
                 pass
-        key=next(iter(output))
-        guide_key=key
-        preview_instances=[(k,paired) for k in sorted(output)
-                           for paired in ((False,True) if pair_on else (False,))]
         primitives_by_layer=getattr(self,"_preview_primitives_by_layer",None)
         if primitives_by_layer is None:
             # Defensive fallback for tests/legacy callers that assign doc directly.
             primitives_by_layer=_index_preview_primitives(self.doc)
             self._preview_primitives_by_layer=primitives_by_layer
-        for row in range(rows):
-            for col in range(cols):
-                ox=page_x+x0*pxmm+col*(bw+gap)*scale*pxmm
-                oy=page_y+ph*pxmm-(y0+row*(bh+gap)*scale)*pxmm
-                mirror_copy=mirror_alternates and (col%2==1)
-                repeats_active=len(output)==1 and not pair_on and (cols>1 or rows>1)
-                cell_effective=grid_cell_transforms(effective,getattr(self.doc,"_grid_copy_transforms",{}) if repeats_active else None,output,row,col)
-                independent=self._independent_grid_active()
-                raster_cell=(row,col) if independent else None
-                # Keep offscreen primitives in the retained scene so the raster
-                # cache still contains the full virtual sheet for later panning.
-                preview_transformers={}
-                def get_preview_transform(layer_key,paired=False):
-                    cache_key=(layer_key,bool(paired))
-                    transformer=preview_transformers.get(cache_key)
-                    if transformer is None:
-                        transformer=_make_preview_transform(
-                            self.doc,layer_key,
-                            cell_effective.get((layer_key,bool(paired)),LayerTransform()),
-                            mirror_bottom,mirror_copy,paired)
-                        preview_transformers[cache_key]=transformer
-                    return transformer
 
-                def map_preview(x,y,layer_key=guide_key,paired=False):
-                    tx,ty=get_preview_transform(layer_key,paired)(x,y)
-                    return ox+tx*scale*pxmm,oy-ty*scale*pxmm
+        def placement_mapper(pl):
+            tr_map={(pl.key,pl.paired):pl.transform}
+            fn=_make_preview_transform(self.doc,pl.key,pl.transform,
+                                       mirror_bottom,pl.mirror_alt,pl.paired)
+            def map_pt(x,y):
+                tx,ty=fn(x,y)
+                return page_x+tx*pxmm,page_y+(ph-ty)*pxmm
+            return map_pt
 
-                # Hit-testing follows the transformed board outline/bounds, so
-                # blank areas inside the board remain draggable too.
-                for hit_key,hit_pair in preview_instances:
-                    minx,miny,maxx,maxy=layer_board_bounds(self.doc,hit_key)
-                    hit_poly=[map_preview(x,y,hit_key,hit_pair) for x,y in
-                              ((minx,miny),(maxx,miny),(maxx,maxy),(minx,maxy))]
-                    self._preview_hit_regions.append((hit_poly,hit_key,hit_pair))
-                    self._preview_hit_cells.append((row,col))
-                    if frame_enabled and fw>0:
-                        frame_extent=fo+fw
-                        frame_poly=[map_preview(x,y,hit_key,hit_pair) for x,y in
-                            ((minx-frame_extent,miny-frame_extent),
-                             (maxx+frame_extent,miny-frame_extent),
-                             (maxx+frame_extent,maxy+frame_extent),
-                             (minx-frame_extent,maxy+frame_extent))]
-                        self._preview_hit_regions.append((frame_poly,hit_key,hit_pair))
-                        self._preview_hit_cells.append((row,col))
+        def placement_raster_tag(pl):
+            cell=(pl.row,pl.col) if self._independent_grid_active(pl.key) else None
+            return raster_instance_tag(pl.key,pl.paired,cell)
 
-                # For a negative image the background is a separate board-area
-                # fill. The optional registration frame is outside this area.
-                if negative_mode:
-                    for bgkey,paired in preview_instances:
-                        minx,miny,maxx,maxy=layer_board_bounds(self.doc,bgkey)
-                        bg=[map_preview(minx,miny,bgkey,paired),map_preview(maxx,miny,bgkey,paired),
-                            map_preview(maxx,maxy,bgkey,paired),map_preview(minx,maxy,bgkey,paired)]
-                        self.canvas.create_polygon(*bg,fill="#080808",outline="",tags=("mask_background",f"layer::{bgkey}",raster_instance_tag(bgkey,paired,raster_cell)))
+        # Hit-testing follows the transformed board outline/bounds.
+        for pl in placements:
+            map_pt=placement_mapper(pl)
+            minx,miny,maxx,maxy=layer_board_bounds(self.doc,pl.key)
+            hit_poly=[map_pt(x,y) for x,y in
+                      ((minx,miny),(maxx,miny),(maxx,maxy),(minx,maxy))]
+            self._preview_hit_regions.append((hit_poly,pl.key,pl.paired))
+            self._preview_hit_cells.append((pl.row,pl.col))
+            if frame_enabled and fw>0:
+                frame_extent=fo+fw
+                frame_poly=[map_pt(x,y) for x,y in
+                    ((minx-frame_extent,miny-frame_extent),
+                     (maxx+frame_extent,miny-frame_extent),
+                     (maxx+frame_extent,maxy+frame_extent),
+                     (minx-frame_extent,maxy+frame_extent))]
+                self._preview_hit_regions.append((frame_poly,pl.key,pl.paired))
+                self._preview_hit_cells.append((pl.row,pl.col))
 
-                source_views={(pkey,paired):(-1e30,-1e30,1e30,1e30)
-                              for pkey,paired in preview_instances}
+        # Negative mask backgrounds under all primitives.
+        if negative_mode:
+            for pl in placements:
+                map_pt=placement_mapper(pl)
+                minx,miny,maxx,maxy=layer_board_bounds(self.doc,pl.key)
+                bg=[map_pt(minx,miny),map_pt(maxx,miny),
+                    map_pt(maxx,maxy),map_pt(minx,maxy)]
+                self.canvas.create_polygon(*bg,fill="#080808",outline="",
+                    tags=("mask_background",f"layer::{pl.key}",placement_raster_tag(pl)))
 
-                # Merge the indexed per-layer lists by original document order.
-                # This retains exact Gerber compositing when users overlap tiles.
-                layer_lists=[primitives_by_layer.get(pkey,()) for pkey in sorted(output)]
-                for _source_index,p in heapq.merge(*layer_lists,key=lambda item:item[0]):
-                    if not p.pts:
-                        continue
-                    bounds=p.bounds
-                    for paired in ((False,True) if pair_on else (False,)):
-                        view_minx,view_miny,view_maxx,view_maxy=source_views[(p.key,paired)]
-                        white=primitive_is_white(p,negative_mode)
-                        color="#ffffff" if white else "#080808"
-                        tags=("primitive",f"layer::{p.key}",raster_instance_tag(p.key,paired,raster_cell))
-                        if p.kind=="circle":
-                            cx,cy=p.pts[0]
-                            r=abs(p.pts[1][0])
-                            x,y=map_preview(cx,cy,p.key,paired)
-                            rr=r*scale*pxmm
-                            self.canvas.create_oval(x-rr,y-rr,x+rr,y+rr,
-                                outline=color,fill=color if p.fill else "",
-                                width=max(1,p.width*scale*pxmm),tags=tags)
+        ordered_for_prims=(sorted(placements,key=lambda pl:(0 if is_mask_artwork(pl.key) else 1))
+                           if negative_mode else placements)
+        for pl in ordered_for_prims:
+            map_pt=placement_mapper(pl)
+            rtag=placement_raster_tag(pl)
+            tags=("primitive",f"layer::{pl.key}",rtag)
+            for _source_index,p in primitives_by_layer.get(pl.key,()):
+                if not p.pts:
+                    continue
+                white=primitive_is_white(p,negative_mode)
+                color="#ffffff" if white else "#080808"
+                if p.kind=="circle":
+                    cx,cy=p.pts[0]
+                    r=abs(p.pts[1][0])
+                    x,y=map_pt(cx,cy)
+                    rr=r*pxmm
+                    self.canvas.create_oval(x-rr,y-rr,x+rr,y+rr,
+                        outline=color,fill=color if p.fill else "",
+                        width=max(1,p.width*pxmm),tags=tags)
+                    if p.hole_d>0:
+                        hr=p.hole_d/2*pxmm
+                        hole_color="#080808" if color=="#ffffff" else "#ffffff"
+                        self.canvas.create_oval(x-hr,y-hr,x+hr,y+hr,
+                            outline=hole_color,fill=hole_color,tags=tags)
+                else:
+                    coords=[]
+                    for x,y in p.pts:
+                        xx,yy=map_pt(x,y)
+                        coords.extend((xx,yy))
+                    if len(coords)>=4:
+                        if p.fill:
+                            self.canvas.create_polygon(*coords,outline=color,fill=color,
+                                                       width=1,tags=tags)
                             if p.hole_d>0:
-                                hr=p.hole_d/2*scale*pxmm
+                                cx,cy=_polygon_centroid(p.pts)
+                                xx,yy=map_pt(cx,cy)
+                                rr=p.hole_d/2*pxmm
                                 hole_color="#080808" if color=="#ffffff" else "#ffffff"
-                                self.canvas.create_oval(x-hr,y-hr,x+hr,y+hr,
+                                self.canvas.create_oval(xx-rr,yy-rr,xx+rr,yy+rr,
                                     outline=hole_color,fill=hole_color,tags=tags)
                         else:
-                            coords=[]
-                            for x,y in p.pts:
-                                xx,yy=map_preview(x,y,p.key,paired)
-                                coords.extend((xx,yy))
-                            xs_=coords[0::2]; ys_=coords[1::2]
-                            if len(coords)>=4:
-                                if p.fill:
-                                    self.canvas.create_polygon(*coords,outline=color,fill=color,
-                                                               width=1,tags=tags)
-                                    if p.hole_d>0:
-                                        cx=sum(x for x,y in p.pts)/len(p.pts)
-                                        cy=sum(y for x,y in p.pts)/len(p.pts)
-                                        xx,yy=map_preview(cx,cy,p.key,paired)
-                                        rr=p.hole_d/2*scale*pxmm
-                                        hole_color="#080808" if color=="#ffffff" else "#ffffff"
-                                        self.canvas.create_oval(xx-rr,yy-rr,xx+rr,yy+rr,
-                                            outline=hole_color,fill=hole_color,tags=tags)
-                                else:
-                                    self.canvas.create_line(*coords,fill=color,
-                                        width=max(1,p.width*scale*pxmm),joinstyle="round",capstyle="round",tags=tags)
+                            self.canvas.create_line(*coords,fill=color,
+                                width=max(1,p.width*pxmm),joinstyle="round",capstyle="round",tags=tags)
 
-                # A true outline-only frame outside the board extents. It never
-                # fills the interior and remains visible against a negative field.
-                for pkey,paired in preview_instances:
-                    minx,miny,maxx,maxy=layer_board_bounds(self.doc,pkey)
-                    if frame_enabled and fw>0:
-                        frame_off=fo+fw/2
-                        frame=[map_preview(minx-frame_off,miny-frame_off,pkey,paired),map_preview(maxx+frame_off,miny-frame_off,pkey,paired),
-                               map_preview(maxx+frame_off,maxy+frame_off,pkey,paired),map_preview(minx-frame_off,maxy+frame_off,pkey,paired)]
-                        frame.extend([frame[0]])
-                        coords=[v for xy in frame for v in xy]
-                        self.canvas.create_line(*coords,fill="#000000",
-                            width=max(1,fw*scale*pxmm),joinstyle="miter",tags=("frame",f"layer::{pkey}",raster_instance_tag(pkey,paired,raster_cell)))
-
-                # Registration marks are part of each film's artwork cache.
-                for pkey,paired in preview_instances:
-                    if crosses_enabled:
-                        mark_off=co+(fo+fw if frame_enabled and fw>0 else 0.0)
-                        centers=[(minx-mark_off,miny-mark_off),(maxx+mark_off,miny-mark_off),
-                                 (minx-mark_off,maxy+mark_off),(maxx+mark_off,maxy+mark_off)]
-                        for cx,cy in centers:
-                            for x1,y1,x2,y2 in _cross_points(cx,cy,cs):
-                                X1,Y1=map_preview(x1,y1,pkey,paired); X2,Y2=map_preview(x2,y2,pkey,paired)
-                                self.canvas.create_line(X1,Y1,X2,Y2,fill="#000000",
-                                    width=max(1,cw*scale*pxmm),tags=("registration",f"layer::{pkey}",raster_instance_tag(pkey,paired,raster_cell)))
+        for pl in placements:
+            map_pt=placement_mapper(pl)
+            rtag=placement_raster_tag(pl)
+            minx,miny,maxx,maxy=layer_board_bounds(self.doc,pl.key)
+            if frame_enabled and fw>0:
+                frame_off=fo+fw/2
+                frame=[map_pt(minx-frame_off,miny-frame_off),map_pt(maxx+frame_off,miny-frame_off),
+                       map_pt(maxx+frame_off,maxy+frame_off),map_pt(minx-frame_off,maxy+frame_off)]
+                frame.extend([frame[0]])
+                coords=[v for xy in frame for v in xy]
+                self.canvas.create_line(*coords,fill="#000000",
+                    width=max(1,fw*pxmm),joinstyle="miter",tags=("frame",f"layer::{pl.key}",rtag))
+            if crosses_enabled:
+                mark_off=co+(fo+fw if frame_enabled and fw>0 else 0.0)
+                centers=[(minx-mark_off,miny-mark_off),(maxx+mark_off,miny-mark_off),
+                         (minx-mark_off,maxy+mark_off),(maxx+mark_off,maxy+mark_off)]
+                for cx,cy in centers:
+                    for x1,y1,x2,y2 in _cross_points(cx,cy,cs):
+                        X1,Y1=map_pt(x1,y1); X2,Y2=map_pt(x2,y2)
+                        self.canvas.create_line(X1,Y1,X2,Y2,fill="#000000",
+                            width=max(1,cw*pxmm),tags=("registration",f"layer::{pl.key}",rtag))
 
         self.canvas.create_text(page_x+8,page_y+8,anchor="nw",
-            text=f"{paper}  |  {self.doc.width:.2f} × {self.doc.height:.2f} mm  |  {cols} × {rows}",
+            text=f"{paper}  |  {self.doc.width:.2f} × {self.doc.height:.2f} mm  |  {len(output)} layer(s), {len(placements)} film(s)",
             fill="#a0a5ab",font=("Segoe UI",8))
         self._draw_measurement()
         self._update_preview_scrollbars()
@@ -3909,6 +4504,7 @@ class PCBPrintApp:
         regions=getattr(self,"_preview_hit_regions",())
         cells=getattr(self,"_preview_hit_cells",[])
         active_cell=self._active_grid_cell()
+        badge_drawn=False
         for idx in range(0,len(regions),2 if frame_on else 1):
             poly,k,is_pair=regions[idx]
             if active_cell is not None and (idx>=len(cells) or cells[idx]!=active_cell):
@@ -3928,18 +4524,20 @@ class PCBPrintApp:
             tags=("active_selection",)
             self.canvas.create_line(*coords,fill="#ffffff",width=5,tags=tags)
             self.canvas.create_line(*coords,fill="#0878e8",width=2,dash=(6,3),tags=tags)
-            left=min(x for x,y in outline); top=min(y for x,y in outline)
-            badge_x=max(view["page_x"]+2,left); badge_y=max(view["page_y"]+2,top-20)
-            text="ACTIVE · "+self.doc.layer_labels.get(key,key)+( " · mirrored" if paired else "")
-            if active_cell is not None:
-                text+=f" · copy {active_cell[0]+1},{active_cell[1]+1}"
-            text_id=self.canvas.create_text(badge_x+5,badge_y+3,anchor="nw",text=text,
-                fill="#ffffff",font=("Segoe UI",8,"bold"),tags=tags)
-            box=self.canvas.bbox(text_id)
-            if box:
-                bg=self.canvas.create_rectangle(box[0]-4,box[1]-2,box[2]+4,box[3]+2,
-                    fill="#0878e8",outline="#0878e8",tags=tags)
-                self.canvas.tag_lower(bg,text_id)
+            if not badge_drawn:
+                left=min(x for x,y in outline); top=min(y for x,y in outline)
+                badge_x=max(view["page_x"]+2,left); badge_y=max(view["page_y"]+2,top-20)
+                text="ACTIVE · "+self.doc.layer_labels.get(key,key)+(" · mirrored" if paired else "")
+                if active_cell is not None:
+                    text+=f" · copy {active_cell[0]+1},{active_cell[1]+1}"
+                text_id=self.canvas.create_text(badge_x+5,badge_y+3,anchor="nw",text=text,
+                    fill="#ffffff",font=("Segoe UI",8,"bold"),tags=tags)
+                box=self.canvas.bbox(text_id)
+                if box:
+                    bg=self.canvas.create_rectangle(box[0]-4,box[1]-2,box[2]+4,box[3]+2,
+                        fill="#0878e8",outline="#0878e8",tags=tags)
+                    self.canvas.tag_lower(bg,text_id)
+                badge_drawn=True
 
     def _draw_measurement(self):
         if not hasattr(self,"canvas") or not hasattr(self.canvas,"delete"):
@@ -4003,7 +4601,22 @@ class PCBPrintApp:
                 self._raster_measurement_photo=photo
                 return
             except Exception:
-                return
+                self._raster_measurement_photo=None
+        # Keep measurement usable in the dependency-free vector preview.
+        for index,(start,end) in enumerate(pairs,1):
+            x1=v["page_x"]+start[0]*v["pxmm"]; y1=v["page_y"]+(v["ph"]-start[1])*v["pxmm"]
+            x2=v["page_x"]+end[0]*v["pxmm"]; y2=v["page_y"]+(v["ph"]-end[1])*v["pxmm"]
+            live_now=live is not None and index==len(pairs)
+            self.canvas.create_line(x1,y1,x2,y2,fill="#d62728",width=2,
+                                    dash=(5,3) if live_now else (),tags=("measurement",))
+            for x,y,label in ((x1,y1,"A"),(x2,y2,"B")):
+                self.canvas.create_oval(x-4,y-4,x+4,y+4,fill="#d62728",outline="white",tags=("measurement",))
+                self.canvas.create_text(x+7,y-7,text=label,fill="#a81919",anchor="sw",tags=("measurement",))
+            dx=end[0]-start[0];dy=end[1]-start[1]
+            prefix="" if live_now else f"{index}: "
+            self.canvas.create_text((x1+x2)/2,(y1+y2)/2-12,
+                text=f"{prefix}{math.hypot(dx,dy):.3f} mm  (ΔX {dx:.2f}, ΔY {dy:.2f})",
+                fill="#a81919",tags=("measurement",))
 
     def clear_measurement(self):
         self._measurements=[]
@@ -4206,13 +4819,38 @@ class PCBPrintApp:
             if math.dist(vertex,miter)<=max(width*10.0,1.0):
                 draw.polygon((vertex,p1,miter,p2),fill=color)
 
-    def _draw_raster_item(self,draw,item,options,kind=None,coords=None,bbox=None,scale=1.0,view=None):
+    def _raster_item_options(self,item,kind):
+        cget=self.canvas.itemcget
+        if kind=="line":
+            return {
+                "fill":cget(item,"fill"),
+                "width":cget(item,"width"),
+                "joinstyle":cget(item,"joinstyle"),
+                "capstyle":cget(item,"capstyle"),
+            }
+        if kind in ("polygon","rectangle","oval"):
+            return {
+                "fill":cget(item,"fill"),
+                "outline":cget(item,"outline"),
+                "width":cget(item,"width"),
+            }
+        if kind=="text":
+            return {
+                "text":cget(item,"text"),
+                "fill":cget(item,"fill"),
+                "font":cget(item,"font"),
+                "justify":cget(item,"justify"),
+            }
+        return {}
+
+    def _draw_raster_item(self,draw,item,options,kind=None,coords=None,bbox=None,scale=1.0,view=None,origin_offset=(0.0,0.0)):
         if kind is None:
             kind=self.canvas.type(item)
         if coords is None:
             coords=self.canvas.coords(item) or []
         if not coords:
             return
+        ox,oy=origin_offset
         pts=[]
         for i in range(0,len(coords)-1,2):
             x,y=float(coords[i]),float(coords[i+1])
@@ -4220,7 +4858,7 @@ class PCBPrintApp:
                 zoom,pan_x,pan_y,cw,ch=view
                 x=(cw/2.0+(x-cw/2.0-pan_x)/zoom)
                 y=(ch/2.0+(y-ch/2.0-pan_y)/zoom)
-            pts.append((x*scale,y*scale))
+            pts.append((x*scale-ox,y*scale-oy))
         if not pts:
             return
         fill=self._raster_color(options.get("fill",""))
@@ -4247,7 +4885,6 @@ class PCBPrintApp:
                     for cx,cy in (pts[0],pts[-1]):
                         draw.ellipse((cx-radius,cy-radius,cx+radius,cy+radius),fill=color)
         elif kind in ("polygon","rectangle","oval"):
-            xy=[v for point in pts for v in point]
             if kind=="polygon":
                 if fill: draw.polygon(pts,fill=fill)
                 if outline: draw.line(pts+[pts[0]],fill=outline,width=width,joint="curve")
@@ -4277,40 +4914,13 @@ class PCBPrintApp:
                     zoom,pan_x,pan_y,cw,ch=view
                     x=cw/2.0+(x-cw/2.0-pan_x)/zoom
                     y=ch/2.0+(y-ch/2.0-pan_y)/zoom
-                x,y=x*scale,y*scale
+                x,y=x*scale-ox,y*scale-oy
             else:
                 x,y=pts[0]
             font_scale=scale/(view[0] if view is not None else 1.0)
             font=self._raster_font(item,options,font_scale)
             justify=options.get("justify","left") or "left"
             draw.multiline_text((x,y),text,font=font,fill=color,spacing=1,align=justify)
-
-    def _snapshot_canvas(self,include_instances=None,exclude_instances=()):
-        if Image is None or ImageDraw is None:
-            return None
-        width=max(1,int(self.canvas.winfo_width()))
-        height=max(1,int(self.canvas.winfo_height()))
-        image=Image.new("RGBA",(width,height),(0,0,0,0))
-        draw=ImageDraw.Draw(image)
-        include=set(include_instances or ())
-        exclude=set(exclude_instances or ())
-        for item in self.canvas.find_all():
-            try:
-                tags=set(self.canvas.gettags(item))
-                instances={tag for tag in tags if tag.startswith("instance::")}
-                if include and not instances.intersection(include):
-                    continue
-                if instances.intersection(exclude):
-                    continue
-                options=self.canvas.itemconfigure(item)
-                options={key:value[-1] if isinstance(value,(tuple,list)) and value else value
-                         for key,value in options.items()}
-                self._draw_raster_item(draw,item,options)
-            except Exception:
-                # Unsupported or concurrently deleted Canvas item: skip it in
-                # the temporary proxy; the exact vector scene is never changed.
-                continue
-        return image
 
     def _install_raster_images(self,images,mode):
         if not images:
@@ -4415,11 +5025,13 @@ class PCBPrintApp:
         factor,left_view,top_view=transform
         target_tags=set(instance_tags)
         base_canonical=self._raster_static_cache.copy() if self._raster_static_cache is not None else scene.copy()
+        origins=getattr(self,"_raster_instance_origins",{})
         for other_tag in self._raster_instance_order:
             if other_tag not in target_tags:
                 other=self._raster_instance_cache.get(other_tag)
                 if other is not None:
-                    base_canonical.alpha_composite(other)
+                    ox,oy=origins.get(other_tag,(0,0))
+                    self._paste_raster_clipped(base_canonical,other,ox,oy)
         base=self._transform_raster_to_view(base_canonical,size,transform,Image.Resampling.BICUBIC)
         images=[(base,0,0,("raster_preview","raster_base"))]
         layer_sources={}
@@ -4428,6 +5040,7 @@ class PCBPrintApp:
             bbox=self._raster_instance_bounds.get(tag)
             if source_layer is None or bbox is None:
                 continue
+            inst_ox,inst_oy=origins.get(tag,(0,0))
             pad=max(2,int(math.ceil(3.0/max(factor,0.05))))
             left=max(0,bbox[0]-pad); top=max(0,bbox[1]-pad)
             right=min(source_layer.width,bbox[2]+pad); bottom=min(source_layer.height,bbox[3]+pad)
@@ -4435,11 +5048,12 @@ class PCBPrintApp:
             out_w=max(1,int(round(canonical_crop.width*factor)))
             out_h=max(1,int(round(canonical_crop.height*factor)))
             cropped=canonical_crop.resize((out_w,out_h),Image.Resampling.LANCZOS)
-            screen_left=left_view+left*factor
-            screen_top=top_view+top*factor
+            canon_x=inst_ox+left; canon_y=inst_oy+top
+            screen_left=left_view+canon_x*factor
+            screen_top=top_view+canon_y*factor
             current_transform=self._manual_transform(key,paired,cell)
             layer_sources[tag]={"image":cropped,"canonical_image":canonical_crop,
-                                "canonical_origin":(left,top),"origin":(screen_left,screen_top),
+                                "canonical_origin":(canon_x,canon_y),"origin":(screen_left,screen_top),
                                 "center":self._instance_screen_center(key,paired,cell),
                                 "base_angle":current_transform.angle_deg,
                                 "base_transform":current_transform,
@@ -4605,6 +5219,7 @@ class PCBPrintApp:
                 continue
             current=self._manual_transform(key,state.get("paired",False),state.get("cell")) if state.get("cell") is not None else store.get(key,state["starts"][key])
             angle=current.angle_deg-layer["base_angle"]
+            if state.get("paired"): angle=-angle
             cx,cy=layer["center"]
             left,top=layer["origin"]
             source=layer["source"]
@@ -4684,7 +5299,7 @@ class PCBPrintApp:
             try:
                 canonical_image,origin=self._rotate_raster_crop(
                     layer["canonical_source"],layer["canonical_origin"],center_source,
-                    current.angle_deg-base.angle_deg)
+                    (base.angle_deg-current.angle_deg) if paired else (current.angle_deg-base.angle_deg))
             except MemoryError:
                 self.redraw(); self._cancel_raster_cache()
                 self._fallback_to_vector_preview("Not enough memory to preserve the moved template")
@@ -4705,50 +5320,48 @@ class PCBPrintApp:
         if minx<0 or miny<0 or maxx>canonical_size[0] or maxy>canonical_size[1]:
             shift_x=-minx; shift_y=-miny
             new_size=(maxx-minx,maxy-miny)
-            # Expansion briefly keeps both old and new cache images alive.
-            estimate=(canonical_size[0]*canonical_size[1]+new_size[0]*new_size[1])*4*(3+len(self._raster_instance_cache))
+            # Only the static background bitmap expands; cropped instances shift in O(1).
+            estimate=(canonical_size[0]*canonical_size[1]+new_size[0]*new_size[1])*4*3
             if estimate>RASTER_CACHE_LIMIT_BYTES:
                 # Rebuild from the exact model and let the normal cache budget
                 # choose vector fallback rather than silently clipping artwork.
                 self.redraw()
                 return False
             try:
-                def expanded(image):
-                    result=Image.new("RGBA",new_size,(0,0,0,0))
-                    result.alpha_composite(image,(shift_x,shift_y))
-                    return result
-                new_static=expanded(self._raster_static_cache)
-                new_instances={tag:expanded(image) for tag,image in self._raster_instance_cache.items()}
+                new_static=Image.new("RGBA",new_size,(0,0,0,0))
+                new_static.alpha_composite(self._raster_static_cache,(shift_x,shift_y))
             except MemoryError:
                 self.redraw(); self._cancel_raster_cache()
                 self._fallback_to_vector_preview("Not enough memory to preserve the moved template")
                 return False
             self._raster_static_cache=new_static
-            self._raster_instance_cache=new_instances
-            self._raster_instance_bounds={tag:image.getbbox() for tag,image in new_instances.items()}
+            for otag,(ox,oy) in list(self._raster_instance_origins.items()):
+                self._raster_instance_origins[otag]=(ox+shift_x,oy+shift_y)
             canonical_size=new_size
             left_view-=shift_x*factor; top_view-=shift_y*factor
             transform=(factor,left_view,top_view)
             self._raster_scene_transform=transform
             pending={tag:(image,(origin[0]+shift_x,origin[1]+shift_y))
                      for tag,(image,origin) in pending.items()}
-        updated={}
-        try:
-            for tag,(image,origin) in pending.items():
-                full=Image.new("RGBA",canonical_size,(0,0,0,0))
-                self._paste_raster_clipped(full,image,*origin)
-                updated[tag]=full
-        except MemoryError:
-            self.redraw(); self._cancel_raster_cache()
-            self._fallback_to_vector_preview("Not enough memory to preserve the moved template")
-            return False
-        self._raster_instance_cache.update(updated)
-        self._raster_instance_bounds.update({tag:image.getbbox() for tag,image in updated.items()})
+        for tag,(image,origin) in pending.items():
+            box=image.getbbox()
+            if box:
+                cx0=max(0,box[0]-2); cy0=max(0,box[1]-2)
+                cx1=min(image.width,box[2]+2); cy1=min(image.height,box[3]+2)
+                cropped=image.crop((cx0,cy0,cx1,cy1))
+                self._raster_instance_cache[tag]=cropped
+                self._raster_instance_origins[tag]=(int(round(origin[0]))+cx0,int(round(origin[1]))+cy0)
+                self._raster_instance_bounds[tag]=cropped.getbbox()
+            else:
+                self._raster_instance_cache[tag]=image
+                self._raster_instance_origins[tag]=(int(round(origin[0])),int(round(origin[1])))
+                self._raster_instance_bounds[tag]=None
         scene=self._raster_static_cache.copy()
         for tag in self._raster_instance_order:
             image=self._raster_instance_cache.get(tag)
             if image is not None:
-                scene.alpha_composite(image)
+                ox,oy=self._raster_instance_origins.get(tag,(0,0))
+                self._paste_raster_clipped(scene,image,ox,oy)
         self._raster_scene_cache=scene
         self._raster_scene_image=scene
         self._raster_scene_cache_size=scene.size
@@ -4809,7 +5422,7 @@ class PCBPrintApp:
             pass
         self._raster_scene_image=None; self._raster_scene_cache=None
         self._raster_scene_cache_size=None; self._raster_scene_view_size=None
-        self._raster_instance_cache={}; self._raster_instance_bounds={}
+        self._raster_instance_cache={}; self._raster_instance_origins={}; self._raster_instance_bounds={}
         self._raster_static_cache=None; self._raster_instance_order=[]
         self._raster_photo_refs=[]; self._raster_item_ids=[]
         self._raster_placeholder_photo=None; self._raster_placeholder_item=None
@@ -4866,13 +5479,29 @@ class PCBPrintApp:
                          max(1,int(math.ceil((bottom-top)*scale))))
             cache_view=(zoom,pan_x+zoom*left,pan_y+zoom*top,width,height)
             items=list(self.canvas.find_all())
-            # Every instance uses a full RGBA bitmap, in addition to the scene,
-            # static background and at least one temporary working buffer.
             instance_tags=set()
             for item in items:
                 try: instance_tags.update(t for t in self.canvas.gettags(item) if t.startswith("instance::"))
                 except tk.TclError: continue
-            estimate=raster_size[0]*raster_size[1]*4*(3+len(instance_tags))
+            pad=max(8,int(math.ceil(8.0*scale)))
+            instance_boxes={}
+            inst_bytes=0
+            for tag in instance_tags:
+                raw_box=self.canvas.bbox(tag) if hasattr(self.canvas,"bbox") else None
+                if raw_box:
+                    cx0=math.floor((width/2.0+(raw_box[0]-width/2.0-pan_x)/zoom-left)*scale)-pad
+                    cy0=math.floor((height/2.0+(raw_box[1]-height/2.0-pan_y)/zoom-top)*scale)-pad
+                    cx1=math.ceil((width/2.0+(raw_box[2]-width/2.0-pan_x)/zoom-left)*scale)+pad
+                    cy1=math.ceil((height/2.0+(raw_box[3]-height/2.0-pan_y)/zoom-top)*scale)+pad
+                    ox=max(0,cx0); oy=max(0,cy0)
+                    iw=max(1,min(raster_size[0],cx1)-ox)
+                    ih=max(1,min(raster_size[1],cy1)-oy)
+                    instance_boxes[tag]=(ox,oy,iw,ih)
+                    inst_bytes+=iw*ih*4
+                else:
+                    instance_boxes[tag]=(0,0,raster_size[0],raster_size[1])
+                    inst_bytes+=raster_size[0]*raster_size[1]*4
+            estimate=raster_size[0]*raster_size[1]*4*3+inst_bytes
             if estimate>RASTER_CACHE_LIMIT_BYTES:
                 # Do not silently lower quality. Keep the exact Canvas vectors
                 # usable and explain how to re-enable the raster cache.
@@ -4889,8 +5518,8 @@ class PCBPrintApp:
                 "scale":scale,"scene":scene,"quality_refresh":quality_refresh,
                 "view_transform":cache_view,
                 "scene_draw":ImageDraw.Draw(scene),"static":static,
-                "static_draw":ImageDraw.Draw(static),"instances":{},"generation":id(items),
-                "item_errors":0,"first_item_error":None,
+                "static_draw":ImageDraw.Draw(static),"instances":{},"instance_boxes":instance_boxes,
+                "generation":id(items),"item_errors":0,"first_item_error":None,
             }
             self._cache_raster_scene_step()
         except Exception as exc:
@@ -4914,9 +5543,7 @@ class PCBPrintApp:
                     continue
                 kind=self.canvas.type(item)
                 coords=self.canvas.coords(item) or []
-                options=self.canvas.itemconfigure(item)
-                options={key:value[-1] if isinstance(value,(tuple,list)) and value else value
-                         for key,value in options.items()}
+                options=self._raster_item_options(item,kind)
                 bbox=self.canvas.bbox(item) if kind=="text" else False
                 self._draw_raster_item(state["scene_draw"],item,options,kind,coords,bbox,state["scale"],state["view_transform"])
                 if not any(tag.startswith("instance::") for tag in tags):
@@ -4924,11 +5551,13 @@ class PCBPrintApp:
                 for tag in tags:
                     if not tag.startswith("instance::"):
                         continue
-                    image=state["instances"].get(tag)
-                    if image is None:
-                        image=Image.new("RGBA",state["size"],(0,0,0,0))
-                        state["instances"][tag]=(image,ImageDraw.Draw(image))
-                    self._draw_raster_item(state["instances"][tag][1],item,options,kind,coords,bbox,state["scale"],state["view_transform"])
+                    ox,oy,iw,ih=state["instance_boxes"].get(tag,(0,0,*state["size"]))
+                    entry=state["instances"].get(tag)
+                    if entry is None:
+                        image=Image.new("RGBA",(iw,ih),(0,0,0,0))
+                        entry=(image,ImageDraw.Draw(image),(ox,oy))
+                        state["instances"][tag]=entry
+                    self._draw_raster_item(entry[1],item,options,kind,coords,bbox,state["scale"],state["view_transform"],(ox,oy))
             except MemoryError:
                 self._fallback_to_vector_preview("Not enough memory to prepare raster preview")
                 return
@@ -4949,7 +5578,8 @@ class PCBPrintApp:
         self._raster_scene_cache=state["scene"]
         self._raster_scene_cache_size=state["size"]
         self._raster_scene_view_size=state["view_size"]
-        self._raster_instance_cache={tag:image for tag,(image,_draw) in state["instances"].items()}
+        self._raster_instance_cache={tag:image for tag,(image,_draw,_orig) in state["instances"].items()}
+        self._raster_instance_origins={tag:orig for tag,(_img,_draw,orig) in state["instances"].items()}
         self._raster_instance_bounds={tag:image.getbbox() for tag,image in self._raster_instance_cache.items()}
         self._raster_instance_order=list(self._raster_instance_cache)
         self._raster_static_cache=state["static"]
@@ -5121,304 +5751,311 @@ class PCBPrintApp:
 
     def _grid_output_transforms(self,selected,cols,rows,pair_on):
         if len(selected)!=1 or pair_on or (cols<=1 and rows<=1): return None
+        key=next(iter(selected))
+        if not self._independent_grid_active(key): return None
         return getattr(self.doc,"_grid_copy_transforms",None)
 
-    def _write_active_sheet_pdf(self,path):
-        cols,rows,gap,margin,paper,landscape,fit=self._settings()
-        fw,fo,cs,co,cw=self._photo_settings()
-        selected=self._print_selected()
-        if not selected: raise ValueError(f"No templates are enabled for output on {Path(self.doc.filename).name}.")
-        self._prepare_tile_layout(selected,paper,landscape,margin,gap)
-        pair_on=bool(self.mirror_pair_var.get())
-        if len(selected)>1 or pair_on: cols=rows=1
-        effective=self._effective_transforms(selected)
-        layout=self._layout_bounds or compute_layout_bounds(self.doc,selected,self._effective_transforms(selected,False),
-            self.mirror_bottom_var.get(),self.negative_var.get(),self.frame_var.get(),fw,
-            self.crosses_var.get(),cs,co,fo,pair_on)
-        return write_pdf(self.doc,str(path),selected,cols,rows,gap,margin,paper,landscape,fit,
-            self.mirror_alt_var.get(),self.mirror_bottom_var.get(),False,
-            negative_mask=self.negative_var.get(),transforms=effective,
-            frame_enabled=self.frame_var.get(),frame_width=fw,frame_offset=fo,
-            crosses_enabled=self.crosses_var.get(),cross_size=cs,cross_offset=co,cross_width=cw,
-            layout_bounds_override=layout,mirror_pair_enabled=pair_on,
-            layout_origin_shift=tuple(self._layout_display_shift),
-            grid_transforms=self._grid_output_transforms(selected,cols,rows,pair_on))
+    def _output_placements(self,selected,gap,margin,paper,landscape):
+        selected=set(selected)
+        if not selected:
+            raise ValueError("No templates are enabled for output.")
+        # Use the same arrangement as the visible sheet; hide unprinted layers
+        # only after layout, so enabling Print does not move other films.
+        visible=self._output_selected()
+        if selected-visible:
+            raise ValueError("Show all print-enabled layers in the preview before exporting or printing, "
+                             "so their positions can be verified.")
+        placements=self._compute_placements(visible,gap,margin,paper,landscape)
+        return [p for p in placements if p.key in selected]
+
+    def _write_active_sheet_pdf(self, path):
+        _cols, _rows, gap, margin, paper, landscape, fit = self._settings()
+        fw, fo, cs, co, cw = self._photo_settings()
+        selected = self._print_selected()
+        if not selected:
+            raise ValueError(f"No templates are enabled for output on {Path(self.doc.filename).name}.")
+        placements = self._output_placements(selected, gap, margin, paper, landscape)
+        return write_pdf(
+            self.doc, str(path), selected, 1, 1, gap, margin, paper, landscape, fit,
+            self.mirror_alt_var.get(), self.mirror_bottom_var.get(), False,
+            negative_mask=self.negative_var.get(),
+            frame_enabled=self.frame_var.get(), frame_width=fw, frame_offset=fo,
+            crosses_enabled=self.crosses_var.get(), cross_size=cs, cross_offset=co, cross_width=cw,
+            mirror_pair_enabled=bool(self.mirror_pair_var.get()),
+            placements=placements,
+        )
 
     def export_pdf(self):
-        pages=[p for p in self._sheet_pages if p.get("doc") and p.get("print_enabled",True)]
+        pages = [p for p in self._sheet_pages if p.get("doc") and p.get("print_enabled", True)]
         if not pages:
-            messagebox.showinfo(APP_NAME,"No sheets are enabled for print/export."); return
-        if not self._confirm_output_warnings(pages): return
-        p=filedialog.asksaveasfilename(title="Save vector PDF",defaultextension=".pdf",
-            initialfile=Path(pages[0]["doc"].filename).stem+"_sheets.pdf",filetypes=[("PDF","*.pdf")])
-        if not p: return
-        previous=self._active_sheet_page; scales=[]; temp_paths=[]
+            messagebox.showinfo(APP_NAME, "No sheets are enabled for print/export.")
+            return
+        if not self._confirm_output_warnings(pages):
+            return
+        p = filedialog.asksaveasfilename(
+            title="Save vector PDF", defaultextension=".pdf",
+            initialfile=Path(pages[0]["doc"].filename).stem + "_sheets.pdf",
+            filetypes=[("PDF", "*.pdf")],
+        )
+        if not p:
+            return
+        previous = self._active_sheet_page
+        temp_paths = []
+        self._suppress_preview_render = True
         try:
             with tempfile.TemporaryDirectory(prefix="gerber-film-pdf-") as temp_dir:
-                for index,page in enumerate(pages,1):
-                    self._activate_sheet_page(page,save_previous=True)
-                    if not self._print_selected(): continue
-                    temp=Path(temp_dir)/f"page-{index:03d}.pdf"
-                    scales.append(self._write_active_sheet_pdf(temp))
+                for index, page in enumerate(pages, 1):
+                    self._activate_sheet_page(page, save_previous=True)
+                    if not self._print_selected():
+                        continue
+                    temp = Path(temp_dir) / f"page-{index:03d}.pdf"
+                    self._write_active_sheet_pdf(temp)
                     temp_paths.append(temp)
                 if not temp_paths:
                     raise ValueError("No templates are enabled for export on the selected sheets.")
-                if len(temp_paths)==1:
-                    shutil.copyfile(temp_paths[0],p)
+                if len(temp_paths) == 1:
+                    shutil.copyfile(temp_paths[0], p)
                 else:
-                    combine_vector_pdfs(temp_paths,p)
+                    combine_vector_pdfs(temp_paths, p)
         except Exception as exc:
-            messagebox.showerror("Could not create PDF",str(exc)); return
+            messagebox.showerror("Could not create PDF", str(exc))
+            return
         finally:
+            self._suppress_preview_render = False
             if previous in self._sheet_pages:
-                self._activate_sheet_page(previous,save_previous=True)
-        self.status_var.set(f"Vector PDF created: {Path(p).name} · {len(pages)} page(s)")
-        if messagebox.askyesno(APP_NAME,"PDF is ready. Open it for printing?"):
+                self._activate_sheet_page(previous, save_previous=True)
+        self.status_var.set(f"Vector PDF created: {Path(p).name} · {len(temp_paths)} page(s)")
+        if messagebox.askyesno(APP_NAME, "PDF is ready. Open it for printing?"):
             self._open_external(p)
 
-    def print_sheet(self):
-        """Print every enabled sheet through the native printer API or CUPS."""
-        if not getattr(self,"_printing_sheet_batch",False):
-            pages=[p for p in self._sheet_pages if p.get("doc") and p.get("print_enabled",True)]
-            if not pages:
-                messagebox.showinfo(APP_NAME,"No sheets are enabled for print/export.")
-                return
-            if not self._confirm_output_warnings(pages): return
-            labels="\\n".join(f"• {p['name']}" for p in pages)
-            backend_note=("On Windows, printing uses Python GDI directly."
-                          if os.name=="nt" else
-                          "On Linux, each sheet is sent as a temporary vector PDF to CUPS/lp.")
-            if not messagebox.askyesno(APP_NAME,
-                    f"Print {len(pages)} enabled sheet(s) to «{self.printer_var.get() or 'system default'}»?\\n\\n"
-                    f"{labels}\\n\\n{backend_note}"):
-                return
-            previous=self._active_sheet_page
-            self._printing_sheet_batch=True
-            try:
-                for page in pages:
-                    self._activate_sheet_page(page,save_previous=True)
-                    if not self._print_selected():
-                        continue
-                    self.print_sheet()
-            finally:
-                self._printing_sheet_batch=False
-                if previous in self._sheet_pages:
-                    self._activate_sheet_page(previous,save_previous=True)
-            return
+    def _print_active_sheet(self):
         if not self.doc:
             return
         if not self._print_selected():
-            messagebox.showinfo(APP_NAME,"Select at least one layer to print.")
+            messagebox.showinfo(APP_NAME, "Select at least one layer to print.")
             return
-        tmp_path=None
+        tmp_path = None
         try:
-            cols,rows,gap,margin,paper,landscape,fit=self._settings()
-            fw,fo,cs,co,cw=self._photo_settings()
-            selected=self._print_selected()
-            self._prepare_tile_layout(selected,paper,landscape,margin,gap)
-            pair_on=bool(self.mirror_pair_var.get())
-            if len(selected)>1 or pair_on:
-                cols=rows=1
-            transforms=self._effective_transforms(selected)
-            bounds=self._layout_bounds or compute_layout_bounds(
-                self.doc,selected,transforms,self.mirror_bottom_var.get(),self.negative_var.get(),
-                self.frame_var.get(),fw,self.crosses_var.get(),cs,co,fo,pair_on)
+            _cols, _rows, gap, margin, paper, landscape, fit = self._settings()
+            fw, fo, cs, co, cw = self._photo_settings()
+            selected = self._print_selected()
+            pair_on = bool(self.mirror_pair_var.get())
+            placements = self._output_placements(selected, gap, margin, paper, landscape)
 
-            if os.name=="nt":
+            if os.name == "nt":
                 try:
                     from windows_print import print_sheet_gdi
                 except ImportError:
                     from .windows_print import print_sheet_gdi
-                scale=print_sheet_gdi(
-                    self.doc,selected,cols=cols,rows=rows,gap=gap,margin=margin,
-                    paper=paper,landscape=landscape,fit=fit,
-                    mirror_alt=self.mirror_alt_var.get(),mirror_bottom=self.mirror_bottom_var.get(),
-                    negative_mask=self.negative_var.get(),transforms=transforms,
-                    frame_enabled=self.frame_var.get(),frame_width=fw,frame_offset=fo,
-                    crosses_enabled=self.crosses_var.get(),cross_size=cs,
-                    cross_offset=co,cross_width=cw,mirror_pair_enabled=pair_on,
+                scale = print_sheet_gdi(
+                    self.doc, selected, cols=1, rows=1, gap=gap, margin=margin,
+                    paper=paper, landscape=landscape, fit=fit,
+                    mirror_alt=self.mirror_alt_var.get(), mirror_bottom=self.mirror_bottom_var.get(),
+                    negative_mask=self.negative_var.get(), transforms=None,
+                    frame_enabled=self.frame_var.get(), frame_width=fw, frame_offset=fo,
+                    crosses_enabled=self.crosses_var.get(), cross_size=cs,
+                    cross_offset=co, cross_width=cw, mirror_pair_enabled=pair_on,
                     printer_name=self.printer_var.get() or None,
                     devmode=self._printer_devmodes.get(self.printer_var.get()),
-                    layout_bounds_override=bounds,
-                    layout_origin_shift=tuple(self._layout_display_shift),
-                    grid_transforms=self._grid_output_transforms(selected,cols,rows,pair_on))
-                self.status_var.set(f"Sent through GDI: {self.printer_var.get() or 'default printer'} · {paper} · {scale*100:.1f}%")
+                    placements=placements,
+                )
+                self.status_var.set(f"Sent through GDI: {self.printer_var.get() or 'default printer'} · {paper} · {scale * 100:.1f}%")
                 return
 
-            # Unix-like systems: submit the generated vector PDF straight to CUPS/lpr.
-            import shutil
-            command=shutil.which("lp") or shutil.which("lpr")
+            command = shutil.which("lp") or shutil.which("lpr")
             if not command:
                 raise RuntimeError("System print command lp/lpr was not found.")
-            fd,tmp_name=tempfile.mkstemp(prefix="PCB_Print_",suffix=".pdf")
-            os.close(fd); tmp_path=Path(tmp_name)
-            scale=write_pdf(self.doc,str(tmp_path),selected,cols,rows,gap,margin,paper,landscape,fit,
-                self.mirror_alt_var.get(),self.mirror_bottom_var.get(),False,
-                negative_mask=self.negative_var.get(),transforms=transforms,
-                frame_enabled=self.frame_var.get(),frame_width=fw,frame_offset=fo,
-                crosses_enabled=self.crosses_var.get(),cross_size=cs,cross_offset=co,cross_width=cw,
-                layout_bounds_override=bounds,mirror_pair_enabled=pair_on,
-                layout_origin_shift=tuple(self._layout_display_shift),
-                grid_transforms=self._grid_output_transforms(selected,cols,rows,pair_on))
-            # CUPS defaults may fit a PDF to the selected media. Request no
-            # scaling so the board artwork remains 1:1; printer margins can
-            # still clip page edges on some devices.
-            no_scale=["-o","print-scaling=none"]
-            if Path(command).name=="lp":
-                print_cmd=([command,"-d",self.printer_var.get(),*no_scale,str(tmp_path)]
-                           if self.printer_var.get() else [command,*no_scale,str(tmp_path)])
-            else:
-                print_cmd=([command,"-P",self.printer_var.get(),*no_scale,str(tmp_path)]
-                           if self.printer_var.get() else [command,*no_scale,str(tmp_path)])
-            result=subprocess.run(print_cmd,capture_output=True,text=True,timeout=30)
+            fd, tmp_name = tempfile.mkstemp(prefix="PCB_Print_", suffix=".pdf")
+            os.close(fd)
+            tmp_path = Path(tmp_name)
+            scale = write_pdf(
+                self.doc, str(tmp_path), selected, 1, 1, gap, margin, paper, landscape, fit,
+                self.mirror_alt_var.get(), self.mirror_bottom_var.get(), False,
+                negative_mask=self.negative_var.get(),
+                frame_enabled=self.frame_var.get(), frame_width=fw, frame_offset=fo,
+                crosses_enabled=self.crosses_var.get(), cross_size=cs, cross_offset=co, cross_width=cw,
+                mirror_pair_enabled=pair_on, placements=placements,
+            )
+            no_scale = ["-o", "print-scaling=none"]
+            printer_flag = "-d" if Path(command).name == "lp" else "-P"
+            print_cmd = (
+                [command, printer_flag, self.printer_var.get(), *no_scale, str(tmp_path)]
+                if self.printer_var.get() else [command, *no_scale, str(tmp_path)]
+            )
+            result = subprocess.run(print_cmd, capture_output=True, text=True, timeout=30)
             if result.returncode:
                 raise RuntimeError((result.stderr or result.stdout or "System printing failed.").strip())
-            self.status_var.set(f"Sheet submitted to print queue · {paper} · {scale*100:.1f}%")
+            self.status_var.set(f"Sheet submitted to print queue · {paper} · {scale * 100:.1f}%")
             tmp_path.unlink(missing_ok=True)
-            tmp_path=None
+            tmp_path = None
         except Exception as e:
             if tmp_path is not None:
-                try: tmp_path.unlink(missing_ok=True)
-                except OSError: pass
-            messagebox.showerror(APP_NAME,f"Could not print sheet:\n{e}")
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            messagebox.showerror(APP_NAME, f"Could not print sheet:\n{e}")
 
-    def _open_external(self,path):
-        try:
-            if hasattr(os,"startfile"): os.startfile(path)
-            elif sys.platform=="darwin": subprocess.Popen(["open",path])
-            else: subprocess.Popen(["xdg-open",path])
-        except Exception:
-            messagebox.showinfo(APP_NAME,f"File saved:\n{path}")
-
-    def export_all_layers(self):
-        if not getattr(self,"_exporting_all_sheets_layers",False):
-            pages=[page for page in self._sheet_pages if page.get("doc") and page.get("print_enabled",True)]
-            if not pages:
-                messagebox.showinfo(APP_NAME,"No sheets are enabled for print/export."); return
-            if not self._confirm_output_warnings(pages): return
-            folder=filedialog.askdirectory(title="Folder for individual layer films")
-            if not folder: return
-            previous=self._active_sheet_page
-            self._exporting_all_sheets_layers=True
-            self._export_all_layers_folder=folder
-            self._export_all_layers_made=[]
-            try:
-                for page in pages:
-                    self._activate_sheet_page(page,save_previous=True)
-                    if self._print_selected(): self.export_all_layers()
-            finally:
-                self._exporting_all_sheets_layers=False
-                self._export_all_layers_folder=None
-                if previous in self._sheet_pages:
-                    self._activate_sheet_page(previous,save_previous=True)
-            made=self._export_all_layers_made
-            self.status_var.set(f"Individual film PDFs created: {len(made)}")
-            if made:
-                messagebox.showinfo(APP_NAME,"Done. Individual template PDFs were saved:\n\n"+"\n".join(made[:20])+
-                    (f"\n… and {len(made)-20}" if len(made)>20 else ""))
+    def print_sheet(self):
+        """Print every enabled sheet through the native printer API or CUPS."""
+        pages = [p for p in self._sheet_pages if p.get("doc") and p.get("print_enabled", True)]
+        if not pages:
+            messagebox.showinfo(APP_NAME, "No sheets are enabled for print/export.")
             return
-        if not self.doc: return
-        folder=self._export_all_layers_folder
+        if not self._confirm_output_warnings(pages):
+            return
+        labels = "\n".join(f"• {p['name']}" for p in pages)
+        backend_note = (
+            "On Windows, printing uses Python GDI directly."
+            if os.name == "nt" else
+            "On Linux, each sheet is sent as a temporary vector PDF to CUPS/lp."
+        )
+        if not messagebox.askyesno(
+            APP_NAME,
+            f"Print {len(pages)} enabled sheet(s) to «{self.printer_var.get() or 'system default'}»?\n\n"
+            f"{labels}\n\n{backend_note}",
+        ):
+            return
+        previous = self._active_sheet_page
+        self._suppress_preview_render = True
         try:
-            cols,rows,gap,margin,paper,landscape,fit=self._settings()
-            fw,fo,cs,co,cw=self._photo_settings()
-            keys=[k for k in self._print_selected() if self.doc.layer_counts.get(k,0)>0]
+            for page in pages:
+                self._activate_sheet_page(page, save_previous=True)
+                if self._print_selected():
+                    self._print_active_sheet()
+        finally:
+            self._suppress_preview_render = False
+            if previous in self._sheet_pages:
+                self._activate_sheet_page(previous, save_previous=True)
+
+    def _open_external(self, path):
+        try:
+            if hasattr(os, "startfile"):
+                os.startfile(path)
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", path])
+            else:
+                subprocess.Popen(["xdg-open", path])
+        except Exception:
+            messagebox.showinfo(APP_NAME, f"File saved:\n{path}")
+
+    def _export_active_sheet_layers(self, folder: str, made_all: list[str]):
+        if not self.doc:
+            return
+        try:
+            _cols, _rows, gap, margin, paper, landscape, fit = self._settings()
+            fw, fo, cs, co, cw = self._photo_settings()
+            keys = [k for k in self._print_selected() if self.doc.layer_counts.get(k, 0) > 0]
             if not keys:
                 raise ValueError("The set contains no layers with geometry.")
-            from re import sub
-            made=[]
-            for index,key in enumerate(keys,1):
-                label=self.doc.layer_labels.get(key,key)
-                safe=sub(r"[^A-Za-z0-9_-]+","_",label).strip("_") or f"layer_{index}"
-                sheet_prefix=(sub(r"[^A-Za-z0-9_-]+","_",self._active_sheet_page["name"]).strip("_")+"_")
-                filename=f"{sheet_prefix}{index:02d}_{safe}{'_NEG' if self.negative_var.get() else ''}.pdf"
-                out=Path(folder)/filename
-                pair_on=bool(self.mirror_pair_var.get())
-                if pair_on:
-                    cols=rows=1
-                    manual=self.layer_transforms.get(key,LayerTransform())
-                    mirror_manual=self.mirror_transforms.get(key,manual)
-                    angle=math.radians(manual.angle_deg)
-                    mirror_angle=math.radians(mirror_manual.angle_deg)
-                    rotated_w=max(self.doc.width*abs(math.cos(a))+self.doc.height*abs(math.sin(a))
-                                  for a in (angle,mirror_angle))
-                    frame_extent,cross_extent=_tile_annotation_extents(
-                        self.frame_var.get(),fw,fo,self.crosses_var.get(),cs,co,cw)
-                    pitch=max(rotated_w+2*frame_extent+max(0.0,gap),
-                              rotated_w+2*cross_extent+0.5 if self.crosses_var.get() else 0.0)
-                    transforms={(key,False):LayerTransform(dx=manual.dx-pitch/2,dy=manual.dy,
-                                    angle_deg=manual.angle_deg,mirror_x=key in self.mirrored_layers),
-                                (key,True):LayerTransform(dx=mirror_manual.dx+pitch/2,dy=mirror_manual.dy,
-                                    angle_deg=mirror_manual.angle_deg,mirror_x=key in self.mirrored_layers)}
-                    bounds=compute_layout_bounds(self.doc,{key},transforms,self.mirror_bottom_var.get(),
-                        self.negative_var.get(),self.frame_var.get(),fw,self.crosses_var.get(),cs,co,fo,True)
-                else:
-                    if len(keys)==1 and (cols>1 or rows>1):
-                        self._prepare_tile_layout({key},paper,landscape,margin,gap)
-                    transforms=self._effective_transforms({key})
-                    bounds=self._layout_bounds if len(keys)==1 and (cols>1 or rows>1) else None
-                scale=write_pdf(self.doc,str(out),{key},cols,rows,gap,margin,paper,landscape,fit,
-                    self.mirror_alt_var.get(),self.mirror_bottom_var.get(),False,
-                    negative_mask=self.negative_var.get(),transforms=transforms,
-                    frame_enabled=self.frame_var.get(),frame_width=fw,frame_offset=fo,
-                    crosses_enabled=self.crosses_var.get(),cross_size=cs,cross_offset=co,cross_width=cw,
-                    layout_bounds_override=bounds,mirror_pair_enabled=pair_on,
-                    layout_origin_shift=tuple(self._layout_display_shift) if bounds is not None and not pair_on else (0.0,0.0),
-                    grid_transforms=self._grid_output_transforms({key},cols,rows,pair_on) if len(keys)==1 else None)
+            made = []
+            sheet_prefix = re.sub(r"[^A-Za-z0-9_-]+", "_", self._active_sheet_page["name"]).strip("_") + "_"
+            for index, key in enumerate(keys, 1):
+                label = self.doc.layer_labels.get(key, key)
+                safe = re.sub(r"[^A-Za-z0-9_-]+", "_", label).strip("_") or f"layer_{index}"
+                filename = f"{sheet_prefix}{index:02d}_{safe}{'_NEG' if self.negative_var.get() else ''}.pdf"
+                out = Path(folder) / filename
+                placements = self._output_placements({key}, gap, margin, paper, landscape)
+                write_pdf(
+                    self.doc, str(out), {key}, 1, 1, gap, margin, paper, landscape, fit,
+                    self.mirror_alt_var.get(), self.mirror_bottom_var.get(), False,
+                    negative_mask=self.negative_var.get(),
+                    frame_enabled=self.frame_var.get(), frame_width=fw, frame_offset=fo,
+                    crosses_enabled=self.crosses_var.get(), cross_size=cs, cross_offset=co, cross_width=cw,
+                    mirror_pair_enabled=bool(self.mirror_pair_var.get()),
+                    placements=placements,
+                )
                 made.append(out.name)
         except Exception as e:
-            messagebox.showerror(APP_NAME,f"Could not export all layers: {e}")
+            messagebox.showerror(APP_NAME, f"Could not export all layers: {e}")
             return
-        self._export_all_layers_made.extend(made)
+        made_all.extend(made)
         self.status_var.set(f"Individual film PDFs created: {len(made)} on {self._active_sheet_page['name']}")
 
-    def export_svg(self):
-        pages=[p for p in self._sheet_pages if p.get("doc") and p.get("print_enabled",True)]
+    def export_all_layers(self):
+        pages = [page for page in self._sheet_pages if page.get("doc") and page.get("print_enabled", True)]
         if not pages:
-            messagebox.showinfo(APP_NAME,"No sheets are enabled for print/export."); return
-        if not self._confirm_output_warnings(pages): return
-        initial=Path(pages[0]["doc"].filename).stem+"_sheets.svg"
-        chosen=filedialog.asksaveasfilename(title="Save vector SVG",defaultextension=".svg",
-                    initialfile=initial,filetypes=[("SVG","*.svg")])
-        if not chosen:return
-        base=Path(chosen); made=[]; previous=self._active_sheet_page
+            messagebox.showinfo(APP_NAME, "No sheets are enabled for print/export.")
+            return
+        if not self._confirm_output_warnings(pages):
+            return
+        folder = filedialog.askdirectory(title="Folder for individual layer films")
+        if not folder:
+            return
+        previous = self._active_sheet_page
+        made = []
+        self._suppress_preview_render = True
         try:
-            for index,page in enumerate(pages,1):
-                self._activate_sheet_page(page,save_previous=True)
-                selected=self._print_selected()
+            for page in pages:
+                self._activate_sheet_page(page, save_previous=True)
+                if self._print_selected():
+                    self._export_active_sheet_layers(folder, made)
+        finally:
+            self._suppress_preview_render = False
+            if previous in self._sheet_pages:
+                self._activate_sheet_page(previous, save_previous=True)
+        self.status_var.set(f"Individual film PDFs created: {len(made)}")
+        if made:
+            messagebox.showinfo(
+                APP_NAME,
+                "Done. Individual template PDFs were saved:\n\n" + "\n".join(made[:20]) +
+                (f"\n… and {len(made) - 20}" if len(made) > 20 else ""),
+            )
+
+    def export_svg(self):
+        pages = [p for p in self._sheet_pages if p.get("doc") and p.get("print_enabled", True)]
+        if not pages:
+            messagebox.showinfo(APP_NAME, "No sheets are enabled for print/export.")
+            return
+        if not self._confirm_output_warnings(pages):
+            return
+        initial = Path(pages[0]["doc"].filename).stem + "_sheets.svg"
+        chosen = filedialog.asksaveasfilename(
+            title="Save vector SVG", defaultextension=".svg",
+            initialfile=initial, filetypes=[("SVG", "*.svg")],
+        )
+        if not chosen:
+            return
+        base = Path(chosen)
+        made = []
+        previous = self._active_sheet_page
+        self._suppress_preview_render = True
+        try:
+            for index, page in enumerate(pages, 1):
+                self._activate_sheet_page(page, save_previous=True)
+                selected = self._print_selected()
                 if not selected:
                     continue
-                if len(pages)==1:
-                    out=base
+                if len(pages) == 1:
+                    out = base
                 else:
-                    safe=re.sub(r"[^A-Za-z0-9_-]+","_",page["name"]).strip("_") or f"sheet_{index}"
-                    out=base.with_name(f"{base.stem}_{index:02d}_{safe}.svg")
-                fw,fo,cs,co,cw=self._photo_settings()
-                cols,rows,gap,margin,paper,landscape,fit=self._settings()
-                self._prepare_tile_layout(selected,paper,landscape,margin,gap)
-                pair_on=bool(self.mirror_pair_var.get())
-                if len(selected)>1 or pair_on: cols=rows=1
-                effective=self._effective_transforms(selected)
-                write_svg(self.doc,str(out),selected,mirror_bottom=self.mirror_bottom_var.get(),
-                    negative_mask=self.negative_var.get(),transforms=effective,
-                    frame_enabled=self.frame_var.get(),frame_width=fw,frame_offset=fo,
-                    crosses_enabled=self.crosses_var.get(),cross_size=cs,cross_offset=co,cross_width=cw,
-                    layout_bounds_override=self._layout_bounds,
-                    mirror_pair_enabled=pair_on,paper=paper,landscape=landscape,
-                    cols=cols,rows=rows,gap=gap,margin=margin,fit=fit,
+                    safe = re.sub(r"[^A-Za-z0-9_-]+", "_", page["name"]).strip("_") or f"sheet_{index}"
+                    out = base.with_name(f"{base.stem}_{index:02d}_{safe}.svg")
+                fw, fo, cs, co, cw = self._photo_settings()
+                _cols, _rows, gap, margin, paper, landscape, fit = self._settings()
+                placements = self._output_placements(selected, gap, margin, paper, landscape)
+                write_svg(
+                    self.doc, str(out), selected, mirror_bottom=self.mirror_bottom_var.get(),
+                    negative_mask=self.negative_var.get(),
+                    frame_enabled=self.frame_var.get(), frame_width=fw, frame_offset=fo,
+                    crosses_enabled=self.crosses_var.get(), cross_size=cs, cross_offset=co, cross_width=cw,
+                    mirror_pair_enabled=bool(self.mirror_pair_var.get()), paper=paper, landscape=landscape,
+                    cols=1, rows=1, gap=gap, margin=margin, fit=fit,
                     mirror_alt=self.mirror_alt_var.get(),
-                    layout_origin_shift=tuple(self._layout_display_shift),
-                    grid_transforms=self._grid_output_transforms(selected,cols,rows,pair_on))
+                    placements=placements,
+                )
                 made.append(out)
             if not made:
                 raise ValueError("No templates are enabled for export on the selected sheets.")
         except Exception as exc:
-            messagebox.showerror(APP_NAME,str(exc)); return
+            messagebox.showerror(APP_NAME, str(exc))
+            return
         finally:
+            self._suppress_preview_render = False
             if previous in self._sheet_pages:
-                self._activate_sheet_page(previous,save_previous=True)
+                self._activate_sheet_page(previous, save_previous=True)
         self.status_var.set(f"Vector SVG export created: {len(made)} file(s)")
-        messagebox.showinfo(APP_NAME,"Vector SVG file(s) saved:\n\n"+"\n".join(path.name for path in made))
+        messagebox.showinfo(APP_NAME, "Vector SVG file(s) saved:\n\n" + "\n".join(path.name for path in made))
 
 
 def main():
@@ -5450,6 +6087,9 @@ def main():
         if initial_ext not in (".zip", ".gbr", ".ger", ".art", ".drl", ".xln", ".exc", ".txt"):
             print("Supported formats: Gerber ZIP, RS-274X/X2, Excellon")
             return 2
+    if tk is None:
+        print("Tkinter is not installed. Install Python Tk support to use the graphical interface.",file=sys.stderr)
+        return 2
     root=TkinterDnD.Tk() if TkinterDnD is not None else tk.Tk()
     try:
         style=ttk.Style(root)
@@ -5460,3 +6100,5 @@ def main():
 
 if __name__=="__main__":
     raise SystemExit(main() or 0)
+
+
