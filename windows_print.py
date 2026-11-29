@@ -1,8 +1,6 @@
 """Direct Windows GDI printer output for Gerber Film Layout (optional pywin32 dependency)."""
 from __future__ import annotations
 
-import math
-
 
 def list_printers():
     """Return installed printer names and the system default printer."""
@@ -67,12 +65,12 @@ def print_sheet_gdi(doc, selected, *, cols, rows, gap, margin, paper, landscape,
 
     try:
         from diptrace_print import (
-            _cross_points, _polygon_centroid, _resolve_output_jobs,
+            _cross_points, _polygon_centroid, _resolve_output_jobs, _placement_negative_flags,
             is_mask_artwork, layer_affine_matrix, layer_board_bounds, primitive_is_white,
         )
     except ImportError:
         from .diptrace_print import (
-            _cross_points, _polygon_centroid, _resolve_output_jobs,
+            _cross_points, _polygon_centroid, _resolve_output_jobs, _placement_negative_flags,
             is_mask_artwork, layer_affine_matrix, layer_board_bounds, primitive_is_white,
         )
 
@@ -215,16 +213,18 @@ def print_sheet_gdi(doc, selected, *, cols, rows, gap, margin, paper, landscape,
                 prims_by_key.setdefault(p.key, []).append(p)
 
         prepared_jobs = []
-        for key, paired, ox, oy, job_scale, mirror_copy, tr in jobs:
+        flags = _placement_negative_flags(jobs, placements, negative_mask)
+        for (key, paired, ox, oy, _job_scale, mirror_copy, tr), is_negative in zip(jobs, flags):
             a, b, tx, c, d, ty = layer_affine_matrix(doc, key, tr, mirror_bottom, mirror_copy, paired)
-            prepared_jobs.append((key, ox, oy, a, b, tx, c, d, ty))
+            prepared_jobs.append((key, ox, oy, a, b, tx, c, d, ty, is_negative))
 
         dc.StartDoc("Gerber Film Layout / PCB Photomask")
         job_started = True
         dc.StartPage()
 
-        if negative_mask:
-            for key, ox, oy, a, b, tx, c, d, ty in prepared_jobs:
+        if any(flags):
+            for key, ox, oy, a, b, tx, c, d, ty, is_negative in prepared_jobs:
+                if not is_negative: continue
                 minx, miny, maxx, maxy = layer_board_bounds(doc, key)
                 corners = [
                     to_device(ox + (a * x + b * y + tx) * scale, oy + (c * x + d * y + ty) * scale)
@@ -235,9 +235,9 @@ def print_sheet_gdi(doc, selected, *, cols, rows, gap, margin, paper, landscape,
         else:
             art_jobs = prepared_jobs
 
-        for key, ox, oy, a, b, tx, c, d, ty in art_jobs:
+        for key, ox, oy, a, b, tx, c, d, ty, is_negative in art_jobs:
             for p in prims_by_key.get(key, ()):
-                color = white if primitive_is_white(p, negative_mask) else black
+                color = white if primitive_is_white(p, is_negative) else black
                 if p.kind == "circle":
                     cx0, cy0 = p.pts[0]
                     radius = abs(p.pts[1][0])
@@ -264,7 +264,7 @@ def print_sheet_gdi(doc, selected, *, cols, rows, gap, margin, paper, landscape,
         if frame_enabled and frame_width > 0:
             inner = max(0.0, frame_offset)
             outer = inner + max(0.0, frame_width)
-            for key, ox, oy, a, b, tx, c, d, ty in prepared_jobs:
+            for key, ox, oy, a, b, tx, c, d, ty, _is_negative in prepared_jobs:
                 minx, miny, maxx, maxy = layer_board_bounds(doc, key)
                 frame_bands = (
                     ((minx - outer, miny - outer), (maxx + outer, miny - outer),
@@ -288,7 +288,7 @@ def print_sheet_gdi(doc, selected, *, cols, rows, gap, margin, paper, landscape,
                 max(0.0, frame_offset) + max(0.0, frame_width)
                 if frame_enabled and frame_width > 0 else 0.0
             )
-            for key, ox, oy, a, b, tx, c, d, ty in prepared_jobs:
+            for key, ox, oy, a, b, tx, c, d, ty, _is_negative in prepared_jobs:
                 minx, miny, maxx, maxy = layer_board_bounds(doc, key)
                 centers = (
                     (minx - off, miny - off), (maxx + off, miny - off),

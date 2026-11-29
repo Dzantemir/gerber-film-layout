@@ -14,6 +14,7 @@ import json
 import tempfile
 import shutil
 import time
+import zlib
 try:
     from PIL import Image, ImageColor, ImageDraw, ImageFont, ImageTk
 except ImportError:  # vector preview remains functional without raster interaction support
@@ -58,7 +59,7 @@ class Primitive:
     bounds: Optional[tuple[float, float, float, float]] = field(default=None, init=False, repr=False)
 
     def __post_init__(self):
-        """Cache conservative source-space bounds for preview viewport culling."""
+        """Cache conservative source-space bounds (used for layer extents and output validation)."""
         if not self.pts:
             return
         if self.kind == "circle" and len(self.pts) >= 2:
@@ -70,7 +71,7 @@ class Primitive:
         xs = [point[0] for point in self.pts]
         ys = [point[1] for point in self.pts]
         # Unfilled paths are stroked; include stroke and any rendered center hole
-        # so culling can only produce false positives, never hide visible pixels.
+        # so the extent is conservative and never smaller than the visible artwork.
         pad = (abs(self.width) / 2.0 if not self.fill else 0.0) + abs(self.hole_d) / 2.0
         self.bounds = (min(xs)-pad, min(ys)-pad, max(xs)+pad, max(ys)+pad)
 
@@ -122,7 +123,41 @@ def layer_board_bounds(doc: BoardDoc, key: str) -> tuple[float, float, float, fl
     return tuple(doc.board_bounds)
 
 
-def parse_gerber_sources(sources, filename: str, source_format: str = "Gerber RS-274X / X2 and Excellon") -> BoardDoc:
+_GERBER_SNIFF = (b"%FS", b"%MO", b"%ADD", b"%AM", b"%TF.FILEFUNCTION")
+_EXCELLON_SNIFF = (b"M48", b";FILE_FORMAT", b";FORMAT={", b"METRIC,", b"INCH,")
+_EXCELLON_TOOL_BYTES_RE = re.compile(rb"(?:^|\n)\s*T0*\d+C[0-9.]+")
+MAX_ZIP_MEMBER_BYTES = 80 * 1024 * 1024
+MAX_ZIP_TOTAL_BYTES = 600 * 1024 * 1024
+
+
+def _shapes_extent(shapes, include_stroke: bool):
+    """Running min/max over shape points without building intermediate point lists."""
+    x0 = y0 = float("inf")
+    x1 = y1 = float("-inf")
+    for sh in shapes:
+        pts = sh.pts
+        if sh.kind == "circle" and len(pts) >= 2:
+            x, y = pts[0]
+            r = abs(pts[1][0])
+            lo_x, hi_x, lo_y, hi_y = x - r, x + r, y - r, y + r
+        elif pts:
+            xs = [pt[0] for pt in pts]
+            ys = [pt[1] for pt in pts]
+            lo_x, hi_x, lo_y, hi_y = min(xs), max(xs), min(ys), max(ys)
+            if include_stroke and sh.width > 0 and sh.kind == "line":
+                half = sh.width / 2
+                lo_x -= half; lo_y -= half; hi_x += half; hi_y += half
+        else:
+            continue
+        if lo_x < x0: x0 = lo_x
+        if lo_y < y0: y0 = lo_y
+        if hi_x > x1: x1 = hi_x
+        if hi_y > y1: y1 = hi_y
+    return None if x0 == float("inf") else (x0, y0, x1, y1)
+
+
+def parse_gerber_sources(sources, filename: str, source_format: str = "Gerber RS-274X / X2 and Excellon",
+                         extra_warnings=()) -> BoardDoc:
     """Read a set of Gerber files and keep each FileFunction as a print layer."""
     try:
         from gerber_x2 import parse_gerber, parse_excellon
@@ -130,25 +165,26 @@ def parse_gerber_sources(sources, filename: str, source_format: str = "Gerber RS
         from .gerber_x2 import parse_gerber, parse_excellon
 
     merged = {}
-    warnings = []
-    excellon_tool_re = re.compile(r"(?:^|\n)\s*T0*\d+C[0-9.]+")
+    warnings = list(extra_warnings)
     for source_name, raw in sources:
         if not raw:
             continue
-        head = raw.decode("ascii", errors="ignore").upper()
+        # One bytes-level upper() instead of decoding and upper-casing the whole file as text.
+        head = raw.upper()
         head_top = head[:16384]
         # RS-274X files need not contain X2 attributes. Detect the core
         # parameter blocks (units, format, apertures, or aperture macros),
         # including files whose first aperture definition occurs much later.
-        if any(token in head for token in ("%FS", "%MO", "%ADD", "%AM", "%TF.FILEFUNCTION")):
+        if any(token in head for token in _GERBER_SNIFF):
             layer = parse_gerber(raw, source_name)
-        elif (any(tok in head_top for tok in ("M48", ";FILE_FORMAT", ";FORMAT={", "METRIC,", "INCH,"))
-              or excellon_tool_re.search(head_top)
+        elif (any(tok in head_top for tok in _EXCELLON_SNIFF)
+              or _EXCELLON_TOOL_BYTES_RE.search(head_top)
               or source_name.lower().endswith((".drl", ".xln", ".exc"))):
             layer = parse_excellon(raw, source_name)
         else:
             warnings.append(f"Skipped unsupported file: {source_name}")
             continue
+        del head, head_top
         warnings.extend(layer.warnings)
         if not layer.shapes:
             if layer.function:
@@ -160,17 +196,21 @@ def parse_gerber_sources(sources, filename: str, source_format: str = "Gerber RS
         if layer.key not in merged:
             merged[layer.key] = layer
         else:
-            merged[layer.key].shapes.extend(layer.shapes)
-            merged[layer.key].warnings.extend(layer.warnings)
+            previous = merged[layer.key]
+            if not layer.key.startswith("gerber:drill"):
+                # Two files for one copper/mask/legend layer is usually a duplicate export.
+                warnings.append(f"{source_name}: maps to the same layer as {previous.source_name or 'an earlier file'} "
+                                f"({layer.label}); the geometry was merged. Remove a duplicate file if this is unintended.")
+            previous.shapes.extend(layer.shapes)
+            previous.warnings.extend(layer.warnings)
 
     if not merged:
         raise ValueError("No supported Gerber/Excellon geometry was found in the selected files.")
 
-    primitives=[]; labels={}; counts={}; roles={}
+    primitives=[]; labels={}; counts={}
     for key, layer in merged.items():
         labels[key]=layer.label
         counts[key]=len(layer.shapes)
-        roles[key]=layer.function.lower()
         for shape in layer.shapes:
             primitives.append(Primitive(key,shape.kind,shape.pts,shape.width,shape.fill,
                                         shape.hole_d,shape.polarity))
@@ -178,28 +218,12 @@ def parse_gerber_sources(sources, filename: str, source_format: str = "Gerber RS
     # Prefer the explicit board profile. If not present, derive the extent from
     # all artwork including stroke radii and flash radii.
     profile = merged.get("gerber:profile")
-    if profile:
-        bound_pts=[]
-        for sh in profile.shapes:
-            if sh.kind=="circle" and len(sh.pts)>=2:
-                x,y=sh.pts[0]; r=abs(sh.pts[1][0])
-                bound_pts.extend([(x-r,y-r),(x+r,y+r)])
-            else:
-                bound_pts.extend(sh.pts)
-    else:
-        bound_pts=[]
-        for sh in (s for layer in merged.values() for s in layer.shapes):
-            if sh.kind=="circle" and len(sh.pts)>=2:
-                x,y=sh.pts[0]; r=abs(sh.pts[1][0]); bound_pts.extend([(x-r,y-r),(x+r,y+r)])
-            else:
-                bound_pts.extend(sh.pts)
-            if sh.width>0 and sh.kind=="line":
-                bound_pts.extend([(x-sh.width/2,y-sh.width/2) for x,y in sh.pts])
-                bound_pts.extend([(x+sh.width/2,y+sh.width/2) for x,y in sh.pts])
-    if not bound_pts:
+    extent = _shapes_extent(profile.shapes, False) if profile else None
+    if extent is None:
+        extent = _shapes_extent((s for layer in merged.values() for s in layer.shapes), True)
+    if extent is None:
         raise ValueError("Gerber files contain no coordinates from which to determine board size.")
-    xs=[p[0] for p in bound_pts]; ys=[p[1] for p in bound_pts]
-    bounds=(min(xs),min(ys),max(xs),max(ys))
+    bounds = extent
     if bounds[2]-bounds[0] <= 0 or bounds[3]-bounds[1] <= 0:
         raise ValueError("Gerber geometry has zero size. Check the FS coordinate format and MO units.")
 
@@ -220,23 +244,32 @@ def parse_gerber_sources(sources, filename: str, source_format: str = "Gerber RS
 
 def parse_gerber_zip(path: str) -> BoardDoc:
     """Load all Gerber/Excellon layers from a ZIP; X2 attributes beat filenames."""
-    sources=[]
+    sources=[]; skipped=[]; total=0
     try:
         with zipfile.ZipFile(path,"r") as zf:
             for info in zf.infolist():
-                if info.is_dir() or info.file_size > 80*1024*1024:
+                if info.is_dir():
                     continue
                 name=info.filename
                 if not (info.flag_bits & 0x800):
+                    # Archives from Russian Windows store OEM cp866 names without the UTF-8 flag.
                     try: name=name.encode("cp437").decode("cp866")
                     except (UnicodeError, ValueError): pass
-                raw=zf.read(info)
+                # The header size can lie, so the limit is enforced while reading.
+                with zf.open(info) as member:
+                    raw=member.read(MAX_ZIP_MEMBER_BYTES+1)
+                if len(raw)>MAX_ZIP_MEMBER_BYTES:
+                    skipped.append(f"Skipped {name}: larger than {MAX_ZIP_MEMBER_BYTES//2**20} MiB.")
+                    continue
                 if not raw.strip():
                     continue
+                total+=len(raw)
+                if total>MAX_ZIP_TOTAL_BYTES:
+                    raise ValueError(f"The ZIP expands to more than {MAX_ZIP_TOTAL_BYTES//2**20} MiB; refusing to load it.")
                 sources.append((name,raw))
     except (zipfile.BadZipFile, OSError) as e:
-        raise ValueError(f"Could not open ZIP: {e}")
-    return parse_gerber_sources(sources,path)
+        raise ValueError(f"Could not open ZIP: {e}") from e
+    return parse_gerber_sources(sources,path,extra_warnings=skipped)
 
 
 def parse_gerber_files(paths) -> BoardDoc:
@@ -244,7 +277,7 @@ def parse_gerber_files(paths) -> BoardDoc:
     for path in paths:
         p=Path(path)
         try: raw=p.read_bytes()
-        except OSError as e: raise ValueError(f"Could not read {p.name}: {e}")
+        except OSError as e: raise ValueError(f"Could not read {p.name}: {e}") from e
         sources.append((p.name,raw))
     if len(paths)==1:
         fmt="Gerber RS-274X / X2 and Excellon"
@@ -643,6 +676,16 @@ class TilePlacement:
     transform: LayerTransform
     mirror_alt: bool
     bounds: tuple[float, float, float, float]
+    # None means use the writer's legacy sheet-wide setting.
+    negative: Optional[bool] = None
+
+
+def _placement_negative_flags(jobs, placements, negative_mask):
+    if placements is not None:
+        if len(placements) != len(jobs):
+            raise ValueError("Placement and output job counts differ.")
+        return [bool(negative_mask) if p.negative is None else bool(p.negative) for p in placements]
+    return [bool(negative_mask)] * len(jobs)
 
 
 def _layer_art_bounds(doc: BoardDoc, key: str) -> tuple[float, float, float, float]:
@@ -1049,13 +1092,26 @@ def _pdf_circle_ops(ops: list[str], x: float, y: float, r: float):
     ))
 
 
+PDF_COMPRESS_MIN_BYTES = 32 * 1024   # small streams stay readable plain text
+
+
+def _pdf_stream_object(stream: bytes) -> bytes:
+    """Content-stream object; large streams are Flate-compressed (about 4x smaller)."""
+    if len(stream) > PDF_COMPRESS_MIN_BYTES:
+        packed = zlib.compress(stream, 6)
+        if len(packed) < len(stream):
+            return (b"<< /Length " + str(len(packed)).encode("ascii") + b" /Filter /FlateDecode >>\nstream\n"
+                    + packed + b"\nendstream")
+    return b"<< /Length " + str(len(stream)).encode("ascii") + b" >>\nstream\n" + stream + b"\nendstream"
+
+
 def _build_pdf_document(pages: list[tuple[bytes, bytes, bytes]]) -> bytes:
     """Serialize one or more (width_pt_bytes, height_pt_bytes, content_stream) pages into PDF 1.4."""
     objects = [b"", b""]
     page_ids = []
     for width_b, height_b, stream in pages:
         content_id = len(objects) + 1
-        objects.append(b"<< /Length " + str(len(stream)).encode("ascii") + b" >>\nstream\n" + stream + b"\nendstream")
+        objects.append(_pdf_stream_object(stream))
         page_id = len(objects) + 1
         objects.append(
             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 " + width_b + b" " + height_b +
@@ -1114,13 +1170,15 @@ def write_pdf(doc: BoardDoc, path: str, selected: set[str], cols=1, rows=1, gap=
             prims_by_key.setdefault(p.key, []).append(p)
 
     prepared_jobs = []
-    for key, paired, ox, oy, _jscale, mirror_copy, tr in jobs:
+    flags = _placement_negative_flags(jobs, placements, negative_mask)
+    for (key, paired, ox, oy, _jscale, mirror_copy, tr), is_negative in zip(jobs, flags):
         a, b, tx, c, d, ty = layer_affine_matrix(doc, key, tr, mirror_bottom, mirror_copy, paired)
-        prepared_jobs.append((key, ox * MM_TO_PT, oy * MM_TO_PT, a, b, tx, c, d, ty))
+        prepared_jobs.append((key, ox * MM_TO_PT, oy * MM_TO_PT, a, b, tx, c, d, ty, is_negative))
 
     ops = ["1 J 1 j"]
-    if negative_mask:
-        for key, ox_pt, oy_pt, a, b, tx, c, d, ty in prepared_jobs:
+    if any(flags):
+        for key, ox_pt, oy_pt, a, b, tx, c, d, ty, is_negative in prepared_jobs:
+            if not is_negative: continue
             minx, miny, maxx, maxy = layer_board_bounds(doc, key)
             bg = [(ox_pt + (a * x + b * y + tx) * sx, oy_pt + (c * x + d * y + ty) * sx)
                   for x, y in ((minx, miny), (maxx, miny), (maxx, maxy), (minx, maxy))]
@@ -1132,9 +1190,9 @@ def write_pdf(doc: BoardDoc, path: str, selected: set[str], cols=1, rows=1, gap=
     else:
         art_jobs = prepared_jobs
 
-    for key, ox_pt, oy_pt, a, b, tx, c, d, ty in art_jobs:
+    for key, ox_pt, oy_pt, a, b, tx, c, d, ty, is_negative in art_jobs:
         for p in prims_by_key.get(key, ()):
-            white = primitive_is_white(p, negative_mask)
+            white = primitive_is_white(p, is_negative)
             gray = "1" if white else "0"
             if p.kind == "circle":
                 cx0, cy0 = p.pts[0]
@@ -1172,7 +1230,7 @@ def write_pdf(doc: BoardDoc, path: str, selected: set[str], cols=1, rows=1, gap=
         fw_pt = max(0.02, frame_width * sx)
         fo = max(0.0, frame_offset) + max(0.0, frame_width) / 2.0
         ops += ["0 G", f"{pdf_num(fw_pt)} w"]
-        for key, ox_pt, oy_pt, a, b, tx, c, d, ty in prepared_jobs:
+        for key, ox_pt, oy_pt, a, b, tx, c, d, ty, _is_negative in prepared_jobs:
             minx, miny, maxx, maxy = layer_board_bounds(doc, key)
             frame_pts = [(ox_pt + (a * x + b * y + tx) * sx, oy_pt + (c * x + d * y + ty) * sx)
                          for x, y in ((minx - fo, miny - fo), (maxx + fo, miny - fo),
@@ -1188,7 +1246,7 @@ def write_pdf(doc: BoardDoc, path: str, selected: set[str], cols=1, rows=1, gap=
             if frame_enabled and frame_width > 0 else 0.0
         )
         ops += ["0 G", f"{pdf_num(max(0.02, cross_width * sx))} w"]
-        for key, ox_pt, oy_pt, a, b, tx, c, d, ty in prepared_jobs:
+        for key, ox_pt, oy_pt, a, b, tx, c, d, ty, _is_negative in prepared_jobs:
             minx, miny, maxx, maxy = layer_board_bounds(doc, key)
             for cx, cy in ((minx - off, miny - off), (maxx + off, miny - off),
                            (minx - off, maxy + off), (maxx + off, maxy + off)):
@@ -1211,10 +1269,14 @@ def combine_vector_pdfs(input_paths, path):
     for source in input_paths:
         data = Path(source).read_bytes()
         media = re.search(rb"/MediaBox \[0 0 ([0-9.]+) ([0-9.]+)\]", data)
-        stream = re.search(rb"stream\r?\n(.*?)\r?\nendstream", data, re.S)
-        if not media or not stream:
+        # The stream is located by its declared /Length, not by scanning for "endstream".
+        head = re.search(rb"<< /Length (\d+)( /Filter /FlateDecode)? >>\nstream\n", data)
+        if not media or not head:
             raise ValueError(f"Could not read generated PDF page: {source}")
-        pages.append((media.group(1), media.group(2), stream.group(1)))
+        stream = data[head.end():head.end() + int(head.group(1))]
+        if head.group(2):
+            stream = zlib.decompress(stream)
+        pages.append((media.group(1), media.group(2), stream))
     if not pages:
         raise ValueError("No printable pages were selected.")
     Path(path).write_bytes(_build_pdf_document(pages))
@@ -1227,7 +1289,7 @@ def write_svg(doc: BoardDoc, path: str, selected: set[str], scale: float = 1.0,
               crosses_enabled=False, cross_size=2.5, cross_offset=2.0, cross_width=0.10,
               layout_bounds_override=None, mirror_pair_enabled=False,
               paper=None, landscape=False, cols=1, rows=1, gap=5.0, margin=5.0,
-              fit=False, mirror_alt=False, layout_origin_shift=(0.0, 0.0), grid_transforms=None,
+              fit=False, mirror_alt=True, layout_origin_shift=(0.0, 0.0), grid_transforms=None,
               placements: Optional[list[TilePlacement]] = None):
     """Export a vector film or, when paper is provided, the actual sheet."""
     if invert and not negative_mask:
@@ -1252,12 +1314,14 @@ def write_svg(doc: BoardDoc, path: str, selected: set[str], scale: float = 1.0,
             prims_by_key.setdefault(p.key, []).append(p)
 
     prepared_jobs = []
-    for key, paired, ox, oy, _jscale, mirror_copy, tr in jobs:
+    flags = _placement_negative_flags(jobs, placements, negative_mask)
+    for (key, paired, ox, oy, _jscale, mirror_copy, tr), is_negative in zip(jobs, flags):
         a, b, tx, c, d, ty = layer_affine_matrix(doc, key, tr, mirror_bottom, mirror_copy, paired)
-        prepared_jobs.append((key, ox, oy, a, b, tx, c, d, ty))
+        prepared_jobs.append((key, ox, oy, a, b, tx, c, d, ty, is_negative))
 
-    if negative_mask:
-        for key, ox, oy, a, b, tx, c, d, ty in prepared_jobs:
+    if any(flags):
+        for key, ox, oy, a, b, tx, c, d, ty, is_negative in prepared_jobs:
+            if not is_negative: continue
             minx, miny, maxx, maxy = layer_board_bounds(doc, key)
             bg = [(ox + (a * x + b * y + tx) * draw_scale,
                    height - (oy + (c * x + d * y + ty) * draw_scale))
@@ -1268,9 +1332,9 @@ def write_svg(doc: BoardDoc, path: str, selected: set[str], scale: float = 1.0,
     else:
         art_jobs = prepared_jobs
 
-    for key, ox, oy, a, b, tx, c, d, ty in art_jobs:
+    for key, ox, oy, a, b, tx, c, d, ty, is_negative in art_jobs:
         for p in prims_by_key.get(key, ()):
-            white = primitive_is_white(p, negative_mask)
+            white = primitive_is_white(p, is_negative)
             color = "white" if white else "black"
             stroke = "none" if p.fill else color
             stroke_width = max(.0001, abs(p.width) * draw_scale)
@@ -1298,21 +1362,21 @@ def write_svg(doc: BoardDoc, path: str, selected: set[str], scale: float = 1.0,
 
     if frame_enabled and frame_width > 0:
         fo = max(0.0, frame_offset) + max(0.0, frame_width) / 2.0
-        for key, ox, oy, a, b, tx, c, d, ty in prepared_jobs:
+        for key, ox, oy, a, b, tx, c, d, ty, _is_negative in prepared_jobs:
             minx, miny, maxx, maxy = layer_board_bounds(doc, key)
             frame = [(ox + (a * x + b * y + tx) * draw_scale,
                       height - (oy + (c * x + d * y + ty) * draw_scale))
                      for x, y in ((minx - fo, miny - fo), (maxx + fo, miny - fo),
                                   (maxx + fo, maxy + fo), (minx - fo, maxy + fo))]
             d_attr = "M " + " L ".join(f"{x:.4f},{y:.4f}" for x, y in frame) + " Z"
-            parts.append(f'<path d="{d_attr}" fill="none" stroke="black" stroke-width="{frame_width * draw_scale:.4f}"/>')
+            parts.append(f'<path d="{d_attr}" fill="none" stroke="black" stroke-width="{max(0.02, frame_width * draw_scale):.4f}"/>')
 
     if crosses_enabled:
         off = max(0.0, cross_offset) + (
             max(0.0, frame_offset) + max(0.0, frame_width)
             if frame_enabled and frame_width > 0 else 0.0
         )
-        for key, ox, oy, a, b, tx, c, d, ty in prepared_jobs:
+        for key, ox, oy, a, b, tx, c, d, ty, _is_negative in prepared_jobs:
             minx, miny, maxx, maxy = layer_board_bounds(doc, key)
             for cx, cy in ((minx - off, miny - off), (maxx + off, miny - off),
                            (minx - off, maxy + off), (maxx + off, maxy + off)):
@@ -1321,7 +1385,7 @@ def write_svg(doc: BoardDoc, path: str, selected: set[str], scale: float = 1.0,
                     Y1 = height - (oy + (c * x1 + d * y1 + ty) * draw_scale)
                     X2 = ox + (a * x2 + b * y2 + tx) * draw_scale
                     Y2 = height - (oy + (c * x2 + d * y2 + ty) * draw_scale)
-                    parts.append(f'<path d="M {X1:.4f},{Y1:.4f} L {X2:.4f},{Y2:.4f}" stroke="black" stroke-width="{cross_width * draw_scale:.4f}"/>')
+                    parts.append(f'<path d="M {X1:.4f},{Y1:.4f} L {X2:.4f},{Y2:.4f}" stroke="black" stroke-width="{max(0.02, cross_width * draw_scale):.4f}" stroke-linecap="round"/>')
 
     parts.append('</svg>')
     Path(path).write_text("\n".join(parts), encoding="utf-8")
@@ -1561,8 +1625,19 @@ class PCBPrintApp:
         self.mirror_pair_chk=ttk.Checkbutton(photo,text="Print a mirrored pair for each layer",variable=self.mirror_pair_var,command=self._selection_changed)
         self.mirror_pair_chk.pack(anchor="w")
         ttk.Label(photo,text="The original and mirrored copy are placed side by side. Cut them out and align them toner-side to toner-side.",wraplength=345,justify="left",foreground="#555").pack(fill="x",pady=(0,4))
-        ttk.Checkbutton(photo,text="Negative for photoresist (exposed areas harden)",variable=self.negative_var,command=self.redraw).pack(anchor="w")
-        ttk.Label(photo,text="Only the selected layer is inverted: dark features become white/transparent and the background becomes black. Black blocks UV; white lets it through.",wraplength=345,justify="left",foreground="#444").pack(fill="x",pady=(2,5))
+        self.negative_scope_var=tk.StringVar(value="All films")
+        scope_row=ttk.Frame(photo); scope_row.pack(fill="x",pady=(2,2))
+        ttk.Label(scope_row,text="Apply negative to",width=20).pack(side="left")
+        self.negative_scope_combo=ttk.Combobox(scope_row,textvariable=self.negative_scope_var,
+            values=("All films","Selected layer","Selected copy"),state="readonly")
+        self.negative_scope_combo.pack(side="left",fill="x",expand=True)
+        self.negative_scope_combo.bind("<<ComboboxSelected>>",self._negative_scope_changed)
+        self.negative_check=ttk.Checkbutton(photo,text="Negative for photoresist",variable=self.negative_var)
+        self.negative_check.pack(anchor="w")
+        self.negative_target_hint=tk.StringVar(value="All films")
+        ttk.Label(photo,textvariable=self.negative_target_hint,wraplength=345,justify="left",foreground="#555").pack(fill="x",pady=(2,2))
+        ttk.Label(photo,text="Select a layer or click a copy on the sheet. In copy mode, independent copy selection is enabled. Negative makes artwork clear on a black background.",wraplength=345,justify="left",foreground="#444").pack(fill="x",pady=(2,5))
+        self.negative_var.trace_add("write",self._negative_value_changed)
         ttk.Checkbutton(photo,text="Unfilled black frame OUTSIDE the board",variable=self.frame_var,command=self.redraw).pack(anchor="w")
         self._field(photo,"Frame width (mm)",self.frame_width_var)
         self._field(photo,"Frame offset (mm)",self.frame_offset_var)
@@ -1841,6 +1916,7 @@ class PCBPrintApp:
         page["view_geometry"]=dict(self._view_geometry) if getattr(self,"_view_geometry",None) else None
         page["hit_regions"]=[(list(poly),key,paired) for poly,key,paired in getattr(self,"_preview_hit_regions",[])]
         page["hit_cells"]=list(getattr(self,"_preview_hit_cells",[]))
+        page["current_placements"]=list(getattr(self,"_current_placements",[]))
         page["independent_copies"]=bool(self.independent_copies_var.get())
         page["scrollbar_state"]=getattr(self,"_preview_scrollbar_state",(False,False))
         page["raster_refs"]=list(getattr(self,"_raster_photo_refs",[]))
@@ -1854,6 +1930,10 @@ class PCBPrintApp:
         if page is getattr(self,"_active_sheet_page",None): return
         if save_previous: self._save_active_sheet_page()
         self._sheet_switching=True
+        # Tk variable traces can request redraw while settings still belong to
+        # the previous sheet. Suppress those intermediate frames until all of
+        # the target sheet's variables have been restored.
+        self._suspend_sheet_setting_redraw=True
         try:
             self.preview_notebook.select(page["frame"])
             self._active_sheet_page=page
@@ -1881,6 +1961,7 @@ class PCBPrintApp:
                 self.import_warnings_var.set("")
                 self.file_label.configure(text="No file open")
                 self.info_var.set("Open a Gerber ZIP or drop files to create a sheet")
+                self._suspend_sheet_setting_redraw=False
                 self.redraw()
                 self.file_menu.entryconfigure(self.save_settings_menu_index,state="disabled")
                 page["initialized"]=True
@@ -1894,20 +1975,30 @@ class PCBPrintApp:
             self._board_settings_loaded=self._load_board_settings(redraw=False)
             self._apply_virtual_sheet_defaults()
             self._sync_virtual_sheet_paper_bounds()
+            if not self._board_settings_loaded:
+                self.doc._negative_default=bool(self.negative_var.get())
+                self.doc._negative_layers={}; self.doc._negative_copies={}
+                self.doc._negative_scope="All films"
+            self.negative_scope_var.set(getattr(self.doc,"_negative_scope","All films"))
+            self._sync_negative_ui()
+            self._suspend_sheet_setting_redraw=False
             page["print_enabled"]=bool(self.sheet_print_var.get())
             self.preview_notebook.tab(page["frame"],text=page["name"])
             self.file_label.configure(text=page["name"])
             self.info_var.set(f"Format: {self.doc.source_format}\nBoard size: {self.doc.width:.3f} × {self.doc.height:.3f} mm\nObjects: {len(self.doc.primitives)} · layers: {len(self.doc.layer_labels)}\nUnits: {self.doc.units}")
             warning_count=len(self.doc.warnings)
             self.import_warnings_var.set(f"Import warnings: {warning_count}. Review before output." if warning_count else "")
-            restored_raster=False if getattr(self,"_suppress_preview_render",False) else (
-                self._restore_page_raster_state(page) if initialized else False)
+            # Even during batch output, restore the target page's own raster
+            # bookkeeping. Otherwise saving it on the next switch associates
+            # the preceding page's image IDs/cache with the wrong canvas.
+            restored_raster=self._restore_page_raster_state(page) if initialized else False
             if not getattr(self,"_suppress_preview_render",False) and (not initialized or not restored_raster):
                 self.redraw()
             else:
                 self._view_geometry=page.get("view_geometry")
                 self._preview_hit_regions=[(list(poly),key,paired) for poly,key,paired in page.get("hit_regions",[])]
                 self._preview_hit_cells=list(page.get("hit_cells",[]))
+                self._current_placements=list(page.get("current_placements",[]))
                 if hasattr(self,"zoom_label"):
                     self.zoom_label.set(f"{self.zoom*100:.0f}%")
                 # If a quality refresh was interrupted during tab switching,
@@ -1920,6 +2011,7 @@ class PCBPrintApp:
             page["initialized"]=True
             self._apply_zoom_controls_visibility()
         finally:
+            self._suspend_sheet_setting_redraw=False
             self._sheet_switching=False
 
     def add_empty_sheet(self):
@@ -2308,6 +2400,11 @@ class PCBPrintApp:
             old_mirror_transforms=dict(self.mirror_transforms)
             old_mirrored=set(self.mirrored_layers)
             old_copies=dict(getattr(self,"layer_copies",{}))
+            # Preserve per-sheet polarity when adding files replaces the BoardDoc.
+            for attr in ("_negative_default", "_negative_layers", "_negative_copies", "_negative_scope"):
+                if hasattr(current,attr):
+                    value=getattr(current,attr)
+                    setattr(merged,attr,dict(value) if isinstance(value,dict) else value)
             self.doc=merged
             self._removed_source_layers.difference_update(added.layer_labels)
             self._active_source_paths.extend(paths)
@@ -2462,6 +2559,31 @@ class PCBPrintApp:
             base=Path(os.environ.get("XDG_CONFIG_HOME",str(Path.home()/".config")))
         return base/"PCB_Print_Test_Modification"/"settings.json"
 
+    def _read_settings_store(self):
+        """Return the settings dict. An unreadable file is moved to *.corrupt, never silently wiped."""
+        path=self._settings_store_path()
+        try:
+            store=json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(store,dict):
+                if not isinstance(store.get("boards"),dict): store["boards"]={}
+                return store
+            raise ValueError("settings root is not an object")
+        except FileNotFoundError:
+            return {"boards":{}}
+        except (OSError,ValueError):
+            try: path.replace(path.with_suffix(path.suffix+".corrupt"))
+            except OSError: pass
+            return {"boards":{}}
+
+    def _write_settings_store(self,store):
+        """Atomic write: temp file in the same folder, then replace."""
+        path=self._settings_store_path()
+        path.parent.mkdir(parents=True,exist_ok=True)
+        tmp=path.with_suffix(path.suffix+".tmp")
+        tmp.write_text(json.dumps(store,ensure_ascii=False,indent=2),encoding="utf-8")
+        tmp.replace(path)
+        return path
+
     @staticmethod
     def _raster_quality_multiplier(value):
         try:
@@ -2576,22 +2698,14 @@ class PCBPrintApp:
             self._hide_preview_tooltip()
         self._apply_zoom_controls_visibility()
         try:
-            path=self._settings_store_path()
-            path.parent.mkdir(parents=True,exist_ok=True)
-            try:
-                store=json.loads(path.read_text(encoding="utf-8"))
-                if not isinstance(store,dict): store={}
-            except (OSError,ValueError):
-                store={"boards":{}}
+            store=self._read_settings_store()
             defaults=store.get("defaults")
             if not isinstance(defaults,dict): defaults={}
             defaults["show_layer_tooltip"]=bool(self.show_layer_tooltip_var.get())
             defaults["show_zoom_controls"]=bool(self.show_zoom_controls_var.get())
             defaults["raster_quality"]=self.raster_quality_var.get()
             store["defaults"]=defaults
-            tmp=path.with_suffix(path.suffix+".tmp")
-            tmp.write_text(json.dumps(store,ensure_ascii=False,indent=2),encoding="utf-8")
-            tmp.replace(path)
+            self._write_settings_store(store)
         except Exception as exc:
             self.status_var.set(f"Could not save interface preferences: {exc}")
 
@@ -2618,7 +2732,7 @@ class PCBPrintApp:
             "gap":self.gap_var.get(), "margin":self.margin_var.get(),
             "printer_name":self.printer_var.get(),
             "mirror_pair":bool(self.mirror_pair_var.get()),
-            "negative":bool(self.negative_var.get()), "frame":bool(self.frame_var.get()),
+            "negative":bool(getattr(getattr(self,"doc",None),"_negative_default",self.negative_var.get())), "frame":bool(self.frame_var.get()),
             "frame_width":self.frame_width_var.get(), "frame_offset":self.frame_offset_var.get(),
             "crosses":bool(self.crosses_var.get()), "cross_size":self.cross_size_var.get(),
             "cross_offset":self.cross_offset_var.get(), "cross_width":self.cross_width_var.get(),
@@ -2632,14 +2746,9 @@ class PCBPrintApp:
             "layer_copies_schema":2,
         }
         try:
-            path=self._settings_store_path()
-            path.parent.mkdir(parents=True,exist_ok=True)
-            try: store=json.loads(path.read_text(encoding="utf-8"))
-            except (OSError,ValueError): store={"boards":{}}
+            store=self._read_settings_store()
             store["defaults"]=data
-            tmp=path.with_suffix(path.suffix+".tmp")
-            tmp.write_text(json.dumps(store,ensure_ascii=False,indent=2),encoding="utf-8")
-            tmp.replace(path)
+            path=self._write_settings_store(store)
             self.status_var.set(f"Application defaults saved: {path}")
             return True
         except Exception as e:
@@ -2652,14 +2761,9 @@ class PCBPrintApp:
                 "The open board profile will not be deleted."):
             return False
         try:
-            path=self._settings_store_path()
-            try: store=json.loads(path.read_text(encoding="utf-8"))
-            except (OSError,ValueError): store={"boards":{}}
+            store=self._read_settings_store()
             store.pop("defaults",None)
-            path.parent.mkdir(parents=True,exist_ok=True)
-            tmp=path.with_suffix(path.suffix+".tmp")
-            tmp.write_text(json.dumps(store,ensure_ascii=False,indent=2),encoding="utf-8")
-            tmp.replace(path)
+            self._write_settings_store(store)
             self.show_layer_tooltip_var.set(True)
             self.show_zoom_controls_var.set(True)
             self.raster_quality_var.set("3×")
@@ -2719,7 +2823,12 @@ class PCBPrintApp:
                  "dx":tr.dx,"dy":tr.dy,"angle":tr.angle_deg}
                 for k,tr in getattr(self.doc,"_grid_copy_transforms",{}).items()],
             "active_grid_copy":list(getattr(self.doc,"_active_grid_copy",(0,0))),
-            "negative":bool(self.negative_var.get()), "frame":bool(self.frame_var.get()),
+            "negative":bool(getattr(self.doc,"_negative_default",self.negative_var.get())),
+            "negative_layers":dict(getattr(self.doc,"_negative_layers",{})),
+            "negative_copies":[{"key":k,"row":r,"col":c,"paired":p,"negative":v}
+                for (k,r,c,p),v in getattr(self.doc,"_negative_copies",{}).items()],
+            "negative_scope":self.negative_scope_var.get(),
+            "frame":bool(self.frame_var.get()),
             "frame_width":self.frame_width_var.get(), "frame_offset":self.frame_offset_var.get(),
             "crosses":bool(self.crosses_var.get()), "cross_size":self.cross_size_var.get(),
             "cross_offset":self.cross_offset_var.get(), "cross_width":self.cross_width_var.get(),
@@ -2743,15 +2852,9 @@ class PCBPrintApp:
             if not silent: messagebox.showinfo(APP_NAME,"Open a board or Gerber set first.")
             return False
         try:
-            path=self._settings_store_path()
-            path.parent.mkdir(parents=True,exist_ok=True)
-            try: store=json.loads(path.read_text(encoding="utf-8"))
-            except (OSError,ValueError): store={"boards":{}}
-            boards=store.setdefault("boards",{})
-            boards[self.settings_key]=self._collect_board_settings()
-            tmp=path.with_suffix(path.suffix+".tmp")
-            tmp.write_text(json.dumps(store,ensure_ascii=False,indent=2),encoding="utf-8")
-            tmp.replace(path)
+            store=self._read_settings_store()
+            store["boards"][self.settings_key]=self._collect_board_settings()
+            path=self._write_settings_store(store)
             if not silent: self.status_var.set(f"Board settings saved: {path}")
             return True
         except Exception as e:
@@ -2855,6 +2958,19 @@ class PCBPrintApp:
                 except (KeyError,ValueError,TypeError):
                     continue
             self.doc._grid_copy_transforms=copies
+            self.doc._negative_default=bool(data.get("negative",False))
+            nl=data.get("negative_layers",{})
+            self.doc._negative_layers={k:bool(v) for k,v in nl.items() if k in self.doc.layer_labels} if isinstance(nl,dict) else {}
+            nc={}
+            for item in data.get("negative_copies",[]):
+                try:
+                    k=item["key"]; r=int(item["row"]); c=int(item["col"])
+                    if k in self.doc.layer_labels and 0<=r<30 and 0<=c<30:
+                        nc[(k,r,c,bool(item.get("paired",False)))]=bool(item["negative"])
+                except (KeyError,TypeError,ValueError): continue
+            self.doc._negative_copies=nc
+            scope=data.get("negative_scope","All films")
+            self.doc._negative_scope=scope if scope in ("All films","Selected layer","Selected copy") else "All films"
             active=data.get("active_grid_copy",[0,0])
             try:
                 row,col=int(active[0]),int(active[1])
@@ -2901,6 +3017,7 @@ class PCBPrintApp:
             # reflection: the copied template key itself has no Bottom role.
             "mirrored":effective_mirror,
             "print":self.print_vars[key].get() if key in self.print_vars else True,
+            "negative":self._negative_for(key,*(cell or (0,0)),paired),
             "copies":self._layer_copies(key),
             # Warnings are project-wide, so keep them conservatively on any copy.
             "warnings":list(self.doc.warnings),
@@ -2937,6 +3054,8 @@ class PCBPrintApp:
         old_copies=dict(self.layer_copies)
         old_copies.pop(key,None)
         self.doc.layer_counts.pop(key,None)
+        getattr(self.doc,"_negative_layers",{}).pop(key,None)
+        self.doc._negative_copies={k:v for k,v in getattr(self.doc,"_negative_copies",{}).items() if k[0]!=key}
         getattr(self.doc,"layer_bounds",{}).pop(key,None)
         self.doc.primitives=[p for p in self.doc.primitives if p.key!=key]
         self.doc.default_on.discard(key)
@@ -3014,6 +3133,9 @@ class PCBPrintApp:
         for layer,var in self.print_vars.items(): var.set(layer==key or layer in old_print)
         self.layer_transforms.update({k:v for k,v in old_transforms.items() if k in self.doc.layer_labels})
         self.layer_transforms[key]=LayerTransform(angle_deg=clip["transform"].angle_deg)
+        if "negative" in clip:
+            self.doc._negative_layers=getattr(self.doc,"_negative_layers",{})
+            self.doc._negative_layers[key]=bool(clip["negative"])
         self.mirror_transforms={k:v for k,v in old_mirror_transforms.items() if k in self.doc.layer_labels}
         self.mirrored_layers=old_mirrored.intersection(self.doc.layer_labels)
         if clip.get("mirrored"): self.mirrored_layers.add(key)
@@ -3330,6 +3452,11 @@ class PCBPrintApp:
         return row,col
 
     def _grid_copy_mode_changed(self):
+        if (self.doc and not self.independent_copies_var.get() and
+                self.negative_scope_var.get()=="Selected copy"):
+            self.negative_scope_var.set("Selected layer")
+            self.doc._negative_scope="Selected layer"
+            self.status_var.set("Copy selection disabled; negative control now applies to the selected layer.")
         if self.doc and not hasattr(self.doc,"_active_grid_copy"):
             self.doc._active_grid_copy=(0,0)
         self._sync_active_transform_fields()
@@ -3348,8 +3475,74 @@ class PCBPrintApp:
         self._grid_copy_store()[(key,cell[0],cell[1],bool(paired))]=LayerTransform(
             combined.dx-base.dx,combined.dy-base.dy,combined.angle_deg-base.angle_deg)
 
+    def _negative_for(self,key,row=0,col=0,paired=False):
+        doc=getattr(self,"doc",None)
+        if not doc:
+            return bool(self.negative_var.get())
+        default=bool(getattr(doc,"_negative_default",self.negative_var.get()))
+        layer=getattr(doc,"_negative_layers",{}).get(key,default)
+        return bool(getattr(doc,"_negative_copies",{}).get((key,row,col,bool(paired)),layer))
+
+    def _sync_negative_ui(self):
+        if not hasattr(self,"negative_scope_var") or getattr(self,"_sheet_switching",False) and not hasattr(self.doc,"_negative_default"):
+            return
+        doc=getattr(self,"doc",None)
+        scope=self.negative_scope_var.get()
+        key=self._active_key() if doc else None
+        cell=self._active_grid_cell() if key else None
+        row,col=cell or (0,0)
+        paired=bool(key and self.active_mirror_copy_var.get() and self.mirror_pair_var.get())
+        if scope=="All films":
+            value=bool(getattr(doc,"_negative_default",False)) if doc else False
+            mixed=bool(doc and (getattr(doc,"_negative_layers",{}) or getattr(doc,"_negative_copies",{})))
+            hint="All films on this sheet"+(" (individual settings exist; changing this clears them)" if mixed else "")
+        elif key:
+            label=doc.layer_labels.get(key,key)
+            value=self._negative_for(key,row,col,paired) if scope=="Selected copy" else bool(getattr(doc,"_negative_layers",{}).get(key,getattr(doc,"_negative_default",False)))
+            hint=(f"Layer: {label} (all copies)" if scope=="Selected layer" else
+                  f"Copy {row+1},{col+1}: {label}"+(" — mirrored" if paired else " — original"))
+        else:
+            value=False; hint="Select a layer on the sheet first."
+        self._syncing_negative=True
+        try: self.negative_var.set(value)
+        finally: self._syncing_negative=False
+        self.negative_target_hint.set(hint)
+        self.negative_check.state(["!disabled"] if (doc and (key or scope=="All films")) else ["disabled"])
+
+    def _negative_value_changed(self,*_):
+        if getattr(self,"_syncing_negative",False) or getattr(self,"_sheet_switching",False) or not getattr(self,"doc",None):
+            return
+        doc=self.doc; scope=self.negative_scope_var.get(); key=self._active_key(); value=bool(self.negative_var.get())
+        if not hasattr(doc,"_negative_default"):
+            doc._negative_default=False; doc._negative_layers={}; doc._negative_copies={}
+        if scope=="All films":
+            doc._negative_default=value; doc._negative_layers={}; doc._negative_copies={}
+        elif not key:
+            self._sync_negative_ui();return
+        elif scope=="Selected layer":
+            doc._negative_layers[key]=value
+            doc._negative_copies={k:v for k,v in doc._negative_copies.items() if k[0]!=key}
+        else:
+            row,col=self._active_grid_cell() or (0,0)
+            paired=bool(self.active_mirror_copy_var.get() and self.mirror_pair_var.get())
+            doc._negative_copies[(key,row,col,paired)]=value
+        self._sync_negative_ui()
+        if hasattr(self,"canvas"): self.redraw()
+        self.save_board_settings(silent=True)
+
+    def _negative_scope_changed(self,event=None):
+        if not getattr(self,"doc",None): return
+        scope=self.negative_scope_var.get()
+        self.doc._negative_scope=scope
+        if scope=="Selected copy" and not self.independent_copies_var.get():
+            self.independent_copies_var.set(True)
+            self._grid_copy_mode_changed()
+        self._sync_negative_ui()
+        self.save_board_settings(silent=True)
+
     def _sync_active_transform_fields(self):
         self._sync_active_copy_fields()
+        self._sync_negative_ui()
         key=self._active_key()
         if not key:
             return
@@ -3873,7 +4066,7 @@ class PCBPrintApp:
             gap=max(0.0,float(self.gap_var.get().replace(",",".")))
             margin=max(0.0,float(self.margin_var.get().replace(",",".")))
         except ValueError:
-            raise ValueError("Check the copy count, tile gap, and page margins.")
+            raise ValueError("Check the copy count, tile gap, and page margins.") from None
         return cols,rows,gap,margin,self.paper_var.get(),self.orient_var.get()=="Landscape",self.fit_var.get()
 
     def _photo_settings(self):
@@ -3884,7 +4077,7 @@ class PCBPrintApp:
             co=max(0.0,float(self.cross_offset_var.get().replace(",",".")))
             cw=max(0.02,float(self.cross_width_var.get().replace(",",".")))
         except ValueError:
-            raise ValueError("Check the frame and registration mark settings.")
+            raise ValueError("Check the frame and registration mark settings.") from None
         return fw,fo,cs,co,cw
 
     def _preview_scroll(self,axis,*args):
@@ -4048,7 +4241,8 @@ class PCBPrintApp:
             cross_offset=co,
             cross_width=cw,
         )
-        return self._stabilize_sheet_placements(proposed,gap,margin,paper,landscape)
+        stable=self._stabilize_sheet_placements(proposed,gap,margin,paper,landscape)
+        return [replace(p,negative=self._negative_for(p.key,p.row,p.col,p.paired)) for p in stable]
 
     def _stabilize_sheet_placements(self, proposed, gap, margin, paper, landscape):
         """Keep existing physical slot anchors stable across layer/copy edits.
@@ -4155,7 +4349,8 @@ class PCBPrintApp:
         return [bykey[ident(p)] for p in proposed]
 
     def redraw(self):
-        if not hasattr(self,"canvas") or getattr(self,"_suppress_preview_render",False):
+        if (not hasattr(self,"canvas") or getattr(self,"_suppress_preview_render",False)
+                or getattr(self,"_suspend_sheet_setting_redraw",False)):
             return
         if self.doc:
             try:
@@ -4208,7 +4403,6 @@ class PCBPrintApp:
             return
         pair_on=bool(self.mirror_pair_var.get())
         mirror_bottom=bool(self.mirror_bottom_var.get())
-        negative_mode=bool(self.negative_var.get())
         frame_enabled=bool(self.frame_var.get())
         crosses_enabled=bool(self.crosses_var.get())
         active_key=self._active_key()
@@ -4230,6 +4424,7 @@ class PCBPrintApp:
         scale=1.0
         placements=self._compute_placements(output,gap,margin,paper,landscape)
         self._current_placements=placements
+        negative_mode=any(pl.negative for pl in placements)
         overall=placements_bounds(placements)
         margins_ok=(pw-2*margin>0 and ph-2*margin>0)
         layout_fits=margins_ok and (
@@ -4296,7 +4491,6 @@ class PCBPrintApp:
             self._preview_primitives_by_layer=primitives_by_layer
 
         def placement_mapper(pl):
-            tr_map={(pl.key,pl.paired):pl.transform}
             fn=_make_preview_transform(self.doc,pl.key,pl.transform,
                                        mirror_bottom,pl.mirror_alt,pl.paired)
             def map_pt(x,y):
@@ -4329,6 +4523,7 @@ class PCBPrintApp:
         # Negative mask backgrounds under all primitives.
         if negative_mode:
             for pl in placements:
+                if not pl.negative: continue
                 map_pt=placement_mapper(pl)
                 minx,miny,maxx,maxy=layer_board_bounds(self.doc,pl.key)
                 bg=[map_pt(minx,miny),map_pt(maxx,miny),
@@ -4345,7 +4540,7 @@ class PCBPrintApp:
             for _source_index,p in primitives_by_layer.get(pl.key,()):
                 if not p.pts:
                     continue
-                white=primitive_is_white(p,negative_mode)
+                white=primitive_is_white(p,bool(pl.negative))
                 color="#ffffff" if white else "#080808"
                 if p.kind=="circle":
                     cx,cy=p.pts[0]
@@ -4935,7 +5130,8 @@ class PCBPrintApp:
         # Keep the old Tk PhotoImages alive until their Canvas items have been
         # hidden/deleted. Releasing them before itemconfigure("all") causes a
         # TclError on Tk and retries a full raster build on every mouse event.
-        old_refs=getattr(self,"_raster_photo_refs",[])
+        # Deliberately unused name: holds the previous PhotoImage list alive until the canvas items are replaced.
+        old_refs=getattr(self,"_raster_photo_refs",[])  # noqa: F841
         old_ids=list(getattr(self,"_raster_item_ids",[]))
         old_mode=getattr(self,"_raster_mode",None)
         previous_items=list(self.canvas.find_all())
@@ -5949,13 +6145,26 @@ class PCBPrintApp:
             if not keys:
                 raise ValueError("The set contains no layers with geometry.")
             made = []
-            sheet_prefix = re.sub(r"[^A-Za-z0-9_-]+", "_", self._active_sheet_page["name"]).strip("_") + "_"
+            # Unicode-aware names (Cyrillic sheet names used to collapse to an empty prefix) plus the
+            # sheet number, so two sheets can never write the same file name.
+            page = self._active_sheet_page
+            sheet_no = next((i for i, p in enumerate(self._sheet_pages, 1) if p is page), 1)
+            sheet_name = re.sub(r"[^\w-]+", "_", page["name"]).strip("_") or "sheet"
+            sheet_prefix = f"{sheet_no:02d}_{sheet_name}_"
+            taken = {name.casefold() for name in made_all}
             for index, key in enumerate(keys, 1):
                 label = self.doc.layer_labels.get(key, key)
-                safe = re.sub(r"[^A-Za-z0-9_-]+", "_", label).strip("_") or f"layer_{index}"
-                filename = f"{sheet_prefix}{index:02d}_{safe}{'_NEG' if self.negative_var.get() else ''}.pdf"
+                safe = re.sub(r"[^\w-]+", "_", label).strip("_") or f"layer_{index}"
+                placements = self._output_placements({key}, gap, margin, paper,landscape)
+                neg_flags={bool(p.negative) for p in placements}
+                suffix="_NEG" if neg_flags=={True} else ("_MIXED" if len(neg_flags)>1 else "")
+                stem = f"{sheet_prefix}{index:02d}_{safe}{suffix}"
+                filename, duplicate = f"{stem}.pdf", 1
+                while filename.casefold() in taken:
+                    duplicate += 1
+                    filename = f"{stem}_{duplicate}.pdf"
+                taken.add(filename.casefold())
                 out = Path(folder) / filename
-                placements = self._output_placements({key}, gap, margin, paper, landscape)
                 write_pdf(
                     self.doc, str(out), {key}, 1, 1, gap, margin, paper, landscape, fit,
                     self.mirror_alt_var.get(), self.mirror_bottom_var.get(), False,
@@ -6095,7 +6304,7 @@ def main():
         style=ttk.Style(root)
         if "vista" in style.theme_names(): style.theme_use("vista")
     except Exception: pass
-    app=PCBPrintApp(root,initial)
+    _app=PCBPrintApp(root,initial)  # kept referenced for the lifetime of the main loop
     root.mainloop()
 
 if __name__=="__main__":

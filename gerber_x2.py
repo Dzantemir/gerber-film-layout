@@ -14,7 +14,7 @@ import re
 from typing import Optional
 
 
-@dataclass
+@dataclass(slots=True)
 class GShape:
     kind: str
     pts: list[tuple[float, float]]
@@ -34,7 +34,7 @@ class GLayer:
     source_name: str = ""
 
 
-@dataclass
+@dataclass(slots=True)
 class Aperture:
     kind: str
     params: list[float] = field(default_factory=list)
@@ -63,6 +63,7 @@ _EXCELLON_MASK_RE = re.compile(r"(?:^|,)\s*(0+)\.(0+)(?=\s*(?:,|$))")
 _EXCELLON_TOOL_DEF_RE = re.compile(r"T0*(\d+).*?C([0-9.]+)")
 _EXCELLON_TOOL_SEL_RE = re.compile(r"^T0*(\d+)$")
 _EXCELLON_COORD_RE = re.compile(r"([XY])([+-]?(?:\d+(?:\.\d*)?|\.\d+))")
+_EXCELLON_ROUTE_RE = re.compile(r"^G0*([0-35])(?!\d)(.*)$")
 _EXCELLON_MODAL_PREFIX_RE = re.compile(r"(?<![A-Z])G0*[015](?![0-9])|(?<![A-Z])G9[01](?![0-9])")
 
 _INFER_RULES = [
@@ -552,6 +553,24 @@ def parse_gerber(data: bytes, filename: str) -> GLayer:
         if len(points) >= 2:
             shapes.append(GShape("line", points, width, False, 0.0, polarity))
 
+    flash_cache: dict = {}
+
+    def flash(ap: Aperture, x: float, y: float, pol: str) -> list[GShape]:
+        """Flash an aperture; the origin-centred geometry is built once per aperture."""
+        entry = flash_cache.get((id(ap), pol))
+        if entry is None or entry[0] is not ap:
+            entry = (ap, _flash(ap, 0.0, 0.0, pol))
+            flash_cache[(id(ap), pol)] = entry
+        out = []
+        for tpl in entry[1]:
+            if tpl.kind == "circle":
+                (px, py), radius = tpl.pts
+                pts = [(x + px, y + py), radius]
+            else:
+                pts = [(x + a, y + b) for a, b in tpl.pts]
+            out.append(GShape(tpl.kind, pts, tpl.width, tpl.fill, tpl.hole_d, tpl.polarity))
+        return out
+
     sr_state = None
 
     def close_sr():
@@ -609,6 +628,8 @@ def parse_gerber(data: bytes, filename: str) -> GLayer:
                 polarity = "clear"
             elif upper.startswith("LPD"):
                 polarity = "dark"
+            elif upper.startswith("IPNEG"):
+                saw_unsupported.add("Legacy %IPNEG% image polarity was found and is NOT applied; the artwork is not inverted. Check polarity before making a film")
             continue
         if upper in ("G01", "G1"):
             interpolation = 1
@@ -650,9 +671,9 @@ def parse_gerber(data: bytes, filename: str) -> GLayer:
         if upper == "G91":
             coord_mode = "I"
             continue
-        if upper in ("M00", "M01", "M02", "M30"):
-            if upper.startswith("M0") or upper == "M30":
-                break
+        if upper in ("M00", "M02", "M30"):
+            break
+        if upper == "M01":  # optional stop: must not truncate the artwork
             continue
         if upper == "G54":
             continue
@@ -719,6 +740,7 @@ def parse_gerber(data: bytes, filename: str) -> GLayer:
                 clockwise = (interpolation == 2)
                 if quadrant_mode == 74:
                     io, jo = _resolve_single_quadrant_ij(start, end, io, jo, clockwise)
+                    saw_unsupported.add("G74 single-quadrant arcs are resolved heuristically; verify arc centres against the source CAD data")
                 path = _arc_points(start, end, io, jo, clockwise)
             else:
                 saw_unsupported.add("An arc without I/J was found and is shown as a straight line.")
@@ -737,7 +759,7 @@ def parse_gerber(data: bytes, filename: str) -> GLayer:
             elif len(path) == 2 and math.hypot(end[0] - start[0], end[1] - start[1]) < 1e-9:
                 # Zero-length D01 is physically a single aperture dot.
                 if active_ap in apertures:
-                    shapes.extend(_flash(apertures[active_ap], nx, ny, polarity))
+                    shapes.extend(flash(apertures[active_ap], nx, ny, polarity))
                 else:
                     add_stroke(path)
             else:
@@ -746,7 +768,7 @@ def parse_gerber(data: bytes, filename: str) -> GLayer:
             if in_region:
                 saw_unsupported.add("D03 flashes inside G36/G37 are not processed.")
             elif active_ap in apertures:
-                shapes.extend(_flash(apertures[active_ap], nx, ny, polarity))
+                shapes.extend(flash(apertures[active_ap], nx, ny, polarity))
             elif active_ap is not None:
                 apertures_used_missing.add(active_ap)
         cur_x, cur_y = nx, ny
@@ -801,6 +823,8 @@ def parse_excellon(data: bytes, filename: str) -> GLayer:
     warnings: list[str] = []
     cur_x = 0.0
     cur_y = 0.0
+    route_mode = False   # G00/G01 routing records follow instead of drill hits
+    route_down = False   # M15 tool-down: G01 moves cut a slot, M16 lifts the tool
     fm = _FILE_FUNCTION_RE.search(text)
     if not fm:
         m_ff = re.search(r"TF\.FileFunction,([^*\r\n%]+)", text, re.I)
@@ -844,8 +868,29 @@ def parse_excellon(data: bytes, filename: str) -> GLayer:
         if up == "G91":
             coord_mode = "I"
             continue
-        if up in ("G05", "G00"):
+        if up == "M15":
+            route_down = True
             continue
+        if up == "M16":
+            route_down = False
+            continue
+        rm = _EXCELLON_ROUTE_RE.match(up)
+        if rm:
+            gcode = int(rm.group(1))
+            up = rm.group(2).strip()
+            if gcode == 5:
+                route_mode = route_down = False
+            else:
+                route_mode = True
+                if gcode == 0:
+                    route_down = False
+            if gcode in (2, 3) and up:
+                # Routed arc: approximated by its chord, never silently.
+                warnings.append(f"{filename}: routed arc record {line!r} is approximated by a straight segment.")
+                up = " ".join(f"{axis}{val}" for axis, val in _EXCELLON_COORD_RE.findall(up)
+                              if axis in "XY").replace(" ", "")
+            if not up:
+                continue
         tm = _EXCELLON_TOOL_DEF_RE.match(up)
         if tm:
             tool_diams[int(tm.group(1))] = float(tm.group(2))
@@ -900,6 +945,7 @@ def parse_excellon(data: bytes, filename: str) -> GLayer:
             coord_mode = "I"
         elif "G90" in up:
             coord_mode = "A"
+        prev_x, prev_y = cur_x, cur_y
         if "X" in values:
             vx = _coord_value(values["X"], dec_d, mode, int_d, unit_scale)
             cur_x = (cur_x + vx) if coord_mode == "I" else vx
@@ -907,6 +953,11 @@ def parse_excellon(data: bytes, filename: str) -> GLayer:
             vy = _coord_value(values["Y"], dec_d, mode, int_d, unit_scale)
             cur_y = (cur_y + vy) if coord_mode == "I" else vy
         d = tool_diams[active] * unit_scale
+        if route_mode:
+            # Routed record: G00 positions the bit, G01 with M15 cuts a slot (round-ended).
+            if route_down and (prev_x, prev_y) != (cur_x, cur_y):
+                shapes.append(GShape("line", [(prev_x, prev_y), (cur_x, cur_y)], d, False, 0.0, "dark"))
+            continue
         shapes.append(GShape("circle", [(cur_x, cur_y), (d / 2, 0)], 0.0, True, 0.0, "dark"))
 
     key, label, role = _layer_identity(function, filename) if function else ("", "", "")
