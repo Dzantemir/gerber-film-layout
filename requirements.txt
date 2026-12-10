@@ -1,5 +1,6 @@
 # Pillow supplies the cached raster preview; exports remain vector.
-Pillow
+# Pillow>=10.1 is needed for ImageFont.load_default(size=...) and Image.Resampling.
+Pillow>=10.1
 # TkinterDnD2 is bundled in vendor/ so drag-and-drop works without pip setup.
-# On Windows, PyWin32 is only required for direct GDI printing and driver settings.
-pywin32
+# PyWin32 is Windows-only: direct GDI printing and driver settings.
+pywin32>=306; sys_platform == "win32"

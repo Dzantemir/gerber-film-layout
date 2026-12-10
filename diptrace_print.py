@@ -45,6 +45,10 @@ MM_TO_PT = 72.0 / 25.4
 # Estimated RGBA cache plus one working buffer, per active sheet. Prevent a
 # single very large preview allocation from exhausting the process at 8x.
 RASTER_CACHE_LIMIT_BYTES = 768 * 1024 * 1024
+# A 32-bit process only has ~2 GB of address space in total, so a 768 MB
+# bitmap budget can starve Tk and Pillow before the fallback triggers.
+if sys.maxsize <= 2**32:
+    RASTER_CACHE_LIMIT_BYTES = 256 * 1024 * 1024
 
 
 @dataclass
@@ -2444,11 +2448,13 @@ class PCBPrintApp:
             else:
                 lpstat=shutil.which("lpstat")
                 if lpstat:
-                    result=subprocess.run([lpstat,"-a"],capture_output=True,text=True,timeout=8)
+                    result=subprocess.run([lpstat,"-a"],capture_output=True,text=True,timeout=8,
+                                      encoding="utf-8",errors="replace")
                     if result.returncode==0:
                         names=sorted({line.split()[0] for line in result.stdout.splitlines()
                                       if line.strip() and len(line.split())>1})
-                    dest=subprocess.run([lpstat,"-d"],capture_output=True,text=True,timeout=8)
+                    dest=subprocess.run([lpstat,"-d"],capture_output=True,text=True,timeout=8,
+                                      encoding="utf-8",errors="replace")
                     if dest.returncode==0 and ":" in dest.stdout:
                         default=dest.stdout.split(":",1)[1].strip()
         except Exception as e:
@@ -6272,7 +6278,8 @@ class PCBPrintApp:
                 [command, printer_flag, self.printer_var.get(), *no_scale, str(tmp_path)]
                 if self.printer_var.get() else [command, *no_scale, str(tmp_path)]
             )
-            result = subprocess.run(print_cmd, capture_output=True, text=True, timeout=30)
+            result = subprocess.run(print_cmd, capture_output=True, text=True, timeout=30,
+                           encoding="utf-8", errors="replace")
             if result.returncode:
                 raise RuntimeError((result.stderr or result.stdout or "System printing failed.").strip())
             self.status_var.set(f"Sheet submitted to print queue · {paper} · {scale * 100:.1f}%")
@@ -6471,6 +6478,25 @@ class PCBPrintApp:
         messagebox.showinfo(APP_NAME, "Vector SVG file(s) saved:\n\n" + "\n".join(path.name for path in made))
 
 
+def _disable_drag_and_drop(reason: str) -> None:
+    """Fall back to plain Tk when the bundled tkdnd build cannot load."""
+    global TkinterDnD, DND_FILES
+    TkinterDnD = None
+    DND_FILES = None
+    print(f"{APP_NAME}: drag-and-drop unavailable ({reason}); continuing without it.",
+          file=sys.stderr)
+
+
+def _create_root():
+    """Create the main window, degrading to plain Tk without tkdnd."""
+    if TkinterDnD is not None:
+        try:
+            return TkinterDnD.Tk()
+        except Exception as exc:  # unsupported CPU/OS, Tcl mismatch, missing binary
+            _disable_drag_and_drop(f"{type(exc).__name__}: {exc}")
+    return tk.Tk()
+
+
 def main():
     if len(sys.argv)>1 and sys.argv[1] == "--check":
         if len(sys.argv)<3:
@@ -6503,7 +6529,7 @@ def main():
     if tk is None:
         print("Tkinter is not installed. Install Python Tk support to use the graphical interface.",file=sys.stderr)
         return 2
-    root=TkinterDnD.Tk() if TkinterDnD is not None else tk.Tk()
+    root=_create_root()
     try:
         style=ttk.Style(root)
         if "vista" in style.theme_names(): style.theme_use("vista")

@@ -1,2 +1,2 @@
-# Optional: only needed to build a Windows executable.
-pyinstaller
+# PyInstaller is a build-only dependency and does not support Python 3.16 yet.
+pyinstaller>=6.10; python_version < "3.16"
